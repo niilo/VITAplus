@@ -1425,10 +1425,14 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         frame = display.next_rendered_frame;
     }
 
-    const uint32_t display_fps = perf_overlay.enabled && screen_renderer.supports_display_timing
-        ? screen_renderer.display_rate.reported_fps(static_cast<uint64_t>(perf_log::now_us()) * 1000)
-        : 0;
-    update_overlays(display_fps);
+#ifdef __ANDROID__
+    const auto stats = perf_overlay.enabled
+        ? screen_renderer.presentation_rates.reported_stats(static_cast<uint64_t>(perf_log::now_us()) * 1000)
+        : gpu_timing::FrameRateStats{};
+    update_overlays(stats);
+#else
+    update_overlays(perf_overlay.stats);
+#endif
     bool has_overlays = false;
     if (overlay_manager) {
         overlay_manager->lock_shared();

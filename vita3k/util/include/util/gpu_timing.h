@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -24,13 +25,28 @@
 
 namespace gpu_timing {
 
+struct FrameRateStats {
+    uint32_t fps = 0;
+    uint32_t avg_fps = 0;
+    uint32_t min_fps = 0;
+    uint32_t max_fps = 0;
+    uint32_t ms_per_frame = 0;
+    uint64_t sample_id = 0;
+    bool estimated = false;
+
+    bool operator==(const FrameRateStats &) const = default;
+};
+
 // Android returns batches of past display times. Measure the intervals between
 // distinct timestamps, independent of how often the renderer polls the driver.
 class DisplayRate {
     uint64_t start_ns = 0;
     uint64_t last_ns = 0;
     uint32_t intervals = 0;
-    uint32_t fps = 0;
+    FrameRateStats stats;
+    std::array<uint32_t, 20> history{};
+    std::size_t count = 0;
+    std::size_t next = 0;
     static constexpr uint64_t second = 1'000'000'000;
 
 public:
@@ -38,23 +54,51 @@ public:
         if (actual_ns <= last_ns)
             return;
         if (!last_ns || actual_ns - last_ns > 2 * second) {
+            *this = {};
             start_ns = last_ns = actual_ns;
-            intervals = fps = 0;
             return;
         }
         last_ns = actual_ns;
         ++intervals;
         const uint64_t elapsed = last_ns - start_ns;
         if (elapsed >= second) {
-            fps = static_cast<uint32_t>((intervals * second + elapsed / 2) / elapsed);
+            stats.fps = static_cast<uint32_t>((intervals * second + elapsed / 2) / elapsed);
+            const uint64_t frame_ns = elapsed / intervals;
+            stats.ms_per_frame = static_cast<uint32_t>((frame_ns + 500'000) / 1'000'000);
+            stats.sample_id = last_ns;
+            history[next] = stats.fps;
+            next = (next + 1) % history.size();
+            count = std::min(count + 1, history.size());
+            stats.min_fps = stats.max_fps = stats.fps;
+            uint64_t sum = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                stats.min_fps = std::min(stats.min_fps, history[i]);
+                stats.max_fps = std::max(stats.max_fps, history[i]);
+                sum += history[i];
+            }
+            stats.avg_fps = static_cast<uint32_t>((sum + count / 2) / count);
             start_ns = last_ns;
             intervals = 0;
         }
     }
 
-    // Zero means that there is no recent measurement.
-    uint32_t reported_fps(uint64_t now_ns) const {
-        return now_ns >= last_ns && now_ns - last_ns <= 2 * second ? fps : 0;
+    FrameRateStats reported_stats(uint64_t now_ns) const {
+        return now_ns >= last_ns && now_ns - last_ns <= 2 * second ? stats : FrameRateStats{};
+    }
+};
+
+struct PresentationRates {
+    DisplayRate displayed;
+    DisplayRate submitted;
+
+    FrameRateStats reported_stats(uint64_t now_ns) const {
+        auto stats = displayed.reported_stats(now_ns);
+        if (!stats.fps) {
+            // A successful FIFO present can still be waiting for the display.
+            stats = submitted.reported_stats(now_ns);
+            stats.estimated = stats.fps != 0;
+        }
+        return stats;
     }
 };
 

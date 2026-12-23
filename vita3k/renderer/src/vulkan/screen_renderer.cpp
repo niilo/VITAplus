@@ -208,10 +208,9 @@ bool ScreenRenderer::setup() {
         state.deep_stencil_use = vk::Format::eD16Unorm;
     }
 
-#ifdef VITA3K_TEST_FIFO
-    // FIFO is required on all Vulkan surfaces. Keep the image count and transform unchanged.
+#ifdef __ANDROID__
+    // Keep frames in order when the game runs below the display refresh rate.
     present_mode = vk::PresentModeKHR::eFifo;
-    LOG_INFO("Android FIFO presentation test enabled");
 #else
     // Prefer Mailbox, then FIFO Relaxed, then FIFO.
     present_mode = vk::PresentModeKHR::eImmediate;
@@ -254,7 +253,7 @@ bool ScreenRenderer::setup() {
 }
 
 void ScreenRenderer::create_swapchain() {
-    display_rate = {};
+    presentation_rates = {};
     surface_capabilities = state.physical_device.getSurfaceCapabilitiesKHR(surface);
 
     if (surface_capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
@@ -613,7 +612,7 @@ void ScreenRenderer::poll_display_times(bool log) {
         if (!timing.actualPresentTime || !timing.presentID)
             continue;
         ++valid;
-        display_rate.record(timing.actualPresentTime);
+        presentation_rates.displayed.record(timing.actualPresentTime);
         if (log)
             perf_log::write("display", "steady_us,present_id", fmt::format("{},{}", timing.actualPresentTime / 1000, timing.presentID));
     }
@@ -661,6 +660,11 @@ void ScreenRenderer::swap_window() {
         present_info.pNext = &times;
     const int64_t present_start = measure ? perf_log::now_us() : 0;
     auto result = state.general_queue.presentKHR(&present_info);
+    const bool presented = result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR;
+#ifdef __ANDROID__
+    if (presented && state.perf_overlay.enabled)
+        presentation_rates.submitted.record(static_cast<uint64_t>(perf_log::now_us()) * 1000);
+#endif
     if (measure) {
         const int64_t now = perf_log::now_us();
         perf_log::write("presents", "steady_us,result", fmt::format("{},{}", now, static_cast<int>(result)));
@@ -668,13 +672,13 @@ void ScreenRenderer::swap_window() {
             fmt::format("{},{},{},{},{},{},{},{},{}", now, present_id, acquire_us, image_wait_us, submitted - submit_start, now - present_start,
                 static_cast<uint32_t>(surface_capabilities.currentTransform), static_cast<uint32_t>(vk::SurfaceTransformFlagBitsKHR::eIdentity), static_cast<int>(present_mode)));
     }
-    if (query_display && present_id % 4 == 0 && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR))
+    if (query_display && present_id % 4 == 0 && presented)
         poll_display_times(measure);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
         need_rebuild = true;
         rebuild_reason = result == vk::Result::eErrorOutOfDateKHR ? "present: out of date" : "present: surface lost";
         need_surface_recreate = result == vk::Result::eErrorSurfaceLostKHR;
-    } else if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
+    } else if (!presented) {
         LOG_ERROR("Could not present KHR.");
         swapchain_image_idx = ~0;
         current_cmd_buffer = nullptr;

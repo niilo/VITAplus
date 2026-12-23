@@ -65,10 +65,6 @@ endif()
 
 if(ANDROID)
 	target_link_libraries(renderer PRIVATE android adrenotools)
-	option(VITA3K_TEST_FIFO "Use FIFO presentation for the Android frame pacing test" OFF)
-	if(VITA3K_TEST_FIFO)
-		target_compile_definitions(renderer PRIVATE VITA3K_TEST_FIFO)
-	endif()
 endif()
 
 if(APPLE)

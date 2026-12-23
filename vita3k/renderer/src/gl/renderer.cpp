@@ -743,7 +743,7 @@ void GLState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         screen_renderer.render(vp_pos, vp_size, need_uv ? uvs : nullptr, static_cast<GLuint>(surface_handle), texture_size, default_fbo);
     }
 
-    update_overlays();
+    update_overlays(perf_overlay.stats);
     if (overlay_manager && overlay_manager->has_visible()) {
         overlay_renderer.render(*overlay_manager,
             vp_pos.x, vp_pos.y, vp_size.x, vp_size.y,

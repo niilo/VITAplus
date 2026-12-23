@@ -63,14 +63,7 @@ void reset_perf_metrics(EmuEnvState &emuenv) {
         return;
 
     auto &renderer = *emuenv.renderer;
-    renderer.perf_overlay.fps = 0;
-    renderer.perf_overlay.avg_fps = 0;
-    renderer.perf_overlay.min_fps = 0;
-    renderer.perf_overlay.max_fps = 0;
-    renderer.perf_overlay.ms_per_frame = 0;
-    renderer.perf_overlay.fps_values.fill(0.0f);
-    renderer.perf_overlay.fps_values_count = 0;
-    renderer.perf_overlay.current_fps_offset = 0;
+    renderer.perf_overlay.stats = {};
 }
 
 void sync_perf_overlay_config(EmuEnvState &emuenv) {
@@ -312,14 +305,10 @@ bool update_runtime_metrics(EmuEnvState &emuenv, LaunchRuntimeMetrics &metrics) 
         return true;
 
     auto &renderer = *emuenv.renderer;
-    renderer.perf_overlay.fps = emuenv.fps;
-    renderer.perf_overlay.avg_fps = emuenv.avg_fps;
-    renderer.perf_overlay.min_fps = emuenv.min_fps;
-    renderer.perf_overlay.max_fps = emuenv.max_fps;
-    renderer.perf_overlay.ms_per_frame = emuenv.ms_per_frame;
-    std::copy(std::begin(emuenv.fps_values), std::end(emuenv.fps_values), renderer.perf_overlay.fps_values.begin());
-    renderer.perf_overlay.fps_values_count = perf_frames_size;
-    renderer.perf_overlay.current_fps_offset = emuenv.current_fps_offset;
+    renderer.perf_overlay.stats = {
+        emuenv.fps, emuenv.avg_fps, emuenv.min_fps, emuenv.max_fps,
+        emuenv.ms_per_frame, emuenv.current_fps_offset
+    };
 
     return true;
 }

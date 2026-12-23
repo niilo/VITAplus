@@ -59,46 +59,23 @@ void perf_overlay::set_position(screen_quadrant quadrant) {
     m_force_repaint = true;
 }
 
-void perf_overlay::set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps,
-    uint32_t max_fps, uint32_t ms_per_frame,
-    const float *fps_values, uint32_t fps_values_count,
-    uint32_t fps_offset, uint32_t display_fps) {
-    const bool changed = (m_fps != fps || m_avg_fps != avg_fps
-        || m_min_fps != min_fps || m_max_fps != max_fps
-        || m_ms_per_frame != ms_per_frame);
+void perf_overlay::set_fps_data(const gpu_timing::FrameRateStats &stats) {
+    if (m_stats == stats && !m_force_repaint)
+        return;
 
-    const bool display_changed = m_display_fps != display_fps;
-    m_display_fps = display_fps;
-    m_fps = fps;
-    m_avg_fps = avg_fps;
-    m_min_fps = min_fps;
-    m_max_fps = max_fps;
-    m_ms_per_frame = ms_per_frame;
-
-    if (changed || display_changed || m_force_repaint) {
-        if ((changed || m_force_repaint) && m_graph_enabled && fps_values && fps_values_count > 0) {
-            m_fps_graph.record_datapoint(static_cast<float>(fps), true);
-            m_fps_graph.set_title(fmt::format("Framerate: {:04.1f}", static_cast<float>(fps)).c_str());
-        }
-
-        update_text();
-        reset_transforms();
-    }
+    if (m_graph_enabled)
+        m_fps_graph.record_datapoint(static_cast<float>(stats.fps), true);
+    m_stats = stats;
+    update_text();
+    reset_transforms();
 }
 
 void perf_overlay::update_text() {
-#ifdef __ANDROID__
-    std::string text = fmt::format("Guest {} FPS", m_fps);
-#else
-    std::string text = fmt::format("FPS: {}", m_fps);
-#endif
+    std::string text = fmt::format("FPS: {}{}", m_stats.estimated ? "~" : "", m_stats.fps);
     if (m_detail != perf_detail_level::minimum)
-        text += fmt::format(" ({} ms)", m_ms_per_frame);
+        text += fmt::format(" ({} ms)", m_stats.ms_per_frame);
     if (m_detail >= perf_detail_level::medium)
-        text += fmt::format("\nAvg: {}  Min: {}  Max: {}", m_avg_fps, m_min_fps, m_max_fps);
-#ifdef __ANDROID__
-    text += m_display_fps ? fmt::format("\nDisplay {} FPS", m_display_fps) : "\nDisplay --";
-#endif
+        text += fmt::format("\nAvg: {}  Min: {}  Max: {}", m_stats.avg_fps, m_stats.min_fps, m_stats.max_fps);
 
     m_body.set_text(text);
     m_body.auto_resize();
@@ -175,7 +152,7 @@ void perf_overlay::reset_transforms() {
 compiled_resource perf_overlay::get_compiled() {
     compiled_resource result;
 
-    if (!visible || m_fps == 0)
+    if (!visible || m_stats.fps == 0)
         return result;
 
     auto &body = m_body.get_compiled();

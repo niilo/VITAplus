@@ -22,8 +22,8 @@
 #include <renderer/frame_host.h>
 #include <renderer/types.h>
 #include <threads/queue.h>
+#include <util/gpu_timing.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -59,14 +59,7 @@ struct PerformanceOverlayState {
     int position = 0;
     int detail = 0;
 
-    uint32_t fps = 0;
-    uint32_t avg_fps = 0;
-    uint32_t min_fps = 0;
-    uint32_t max_fps = 0;
-    uint32_t ms_per_frame = 0;
-    std::array<float, 20> fps_values = {};
-    uint32_t fps_values_count = 0;
-    uint32_t current_fps_offset = 0;
+    gpu_timing::FrameRateStats stats;
 };
 
 class TextureCache;
@@ -178,7 +171,7 @@ struct State {
 
     PerformanceOverlayState perf_overlay;
 
-    void update_overlays(uint32_t display_fps = 0);
+    void update_overlays(const gpu_timing::FrameRateStats &stats);
     void init_overlay_font_dirs();
 
     virtual bool init() = 0;

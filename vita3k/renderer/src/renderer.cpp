@@ -88,7 +88,7 @@ std::vector<uint32_t> State::dump_frame_on_render_thread(DisplayState &display, 
     }
 }
 
-void State::update_overlays(uint32_t display_fps) {
+void State::update_overlays(const gpu_timing::FrameRateStats &stats) {
     if (!overlay_manager)
         return;
 
@@ -130,17 +130,14 @@ void State::update_overlays(uint32_t display_fps) {
         }
     }
 
-    if (perf_overlay.enabled && perf_overlay.fps > 0) {
+    if (perf_overlay.enabled && stats.fps > 0) {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (!perf)
             perf = overlay_manager->create<overlay::perf_overlay>();
 
         perf->set_position(static_cast<overlay::screen_quadrant>(perf_overlay.position));
         perf->set_detail_level(static_cast<overlay::perf_detail_level>(perf_overlay.detail));
-        perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
-            perf_overlay.max_fps, perf_overlay.ms_per_frame,
-            perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset, display_fps);
+        perf->set_fps_data(stats);
     } else {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (perf)

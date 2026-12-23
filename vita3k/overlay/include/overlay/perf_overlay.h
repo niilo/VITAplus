@@ -19,6 +19,7 @@
 
 #include <overlay/controls.h>
 #include <overlay/overlay.h>
+#include <util/gpu_timing.h>
 
 #include <chrono>
 #include <cstdint>
@@ -50,10 +51,7 @@ struct perf_overlay : public overlay {
     // Configuration
     void set_detail_level(perf_detail_level level);
     void set_position(screen_quadrant quadrant);
-    void set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps,
-        uint32_t max_fps, uint32_t ms_per_frame,
-        const float *fps_values, uint32_t fps_values_count,
-        uint32_t fps_offset, uint32_t display_fps);
+    void set_fps_data(const gpu_timing::FrameRateStats &stats);
 
     compiled_resource get_compiled() override;
 
@@ -69,13 +67,7 @@ private:
     graph m_fps_graph;
     bool m_graph_enabled = false;
 
-    // Cached stats
-    uint32_t m_fps = 0;
-    uint32_t m_display_fps = 0;
-    uint32_t m_avg_fps = 0;
-    uint32_t m_min_fps = 0;
-    uint32_t m_max_fps = 0;
-    uint32_t m_ms_per_frame = 0;
+    gpu_timing::FrameRateStats m_stats;
 
     bool m_force_repaint = true;
 

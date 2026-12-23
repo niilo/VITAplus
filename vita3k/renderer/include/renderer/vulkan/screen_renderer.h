@@ -46,7 +46,7 @@ public:
     vk::SurfaceFormatKHR surface_format;
     vk::PresentModeKHR present_mode{};
     bool supports_display_timing = false;
-    gpu_timing::DisplayRate display_rate;
+    gpu_timing::PresentationRates presentation_rates;
     vk::Extent2D extent;
     uint32_t swapchain_size{};
     std::vector<vk::Image> swapchain_images;
