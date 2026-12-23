@@ -61,6 +61,7 @@
 
 #include <util/fs.h>
 #include <util/log.h>
+#include <util/perf_log.h>
 #include <util/string_utils.h>
 
 #if USE_DISCORD
@@ -563,6 +564,7 @@ void shutdown_app_runtime(EmuEnvState &state) {
     state.renderer->cleanup();
     state.renderer.reset();
 
+    perf_log::stop();
     deinit_mem(state.mem);
 }
 

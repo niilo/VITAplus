@@ -1,0 +1,102 @@
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae777..8136cb28 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -315,19 +315,26 @@ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor,
+ }
+
+ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
++    // On failure this reports which lookup missed. The embedding emulator
++    // usually discards stdout (Android does), so stderr is used: a
++    // debuggable Android process routes it to logcat.
++    const char *stage = "reverse entry lookup";
++    CodePtr entry_point = nullptr;
+     {
+         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
+
+-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
++        entry_point = ReverseGetEntryPoint(host_ptr);
+         if (!entry_point) {
+             goto fail;
+         }
+
++        stage = "block lookup";
+         const auto block_info = block_infos.find(entry_point);
+         if (block_info == block_infos.end()) {
+             goto fail;
+         }
+
++        stage = "patch lookup";
+         const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
+         if (patch_entry == block_info->second.fastmem_patch_info.end()) {
+             goto fail;
+@@ -345,8 +352,8 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+     }
+
+ fail:
+-    fmt::print("dynarmic: Segfault happened within JITted code at host_pc = {:016x}\n", host_pc);
+-    fmt::print("Segfault wasn't at a fastmem patch location!\n");
++    fmt::print(stderr, "dynarmic: segfault within JITted code at host_pc = {:016x} ({} failed, entry point {:016x})\n",
++               host_pc, stage, mcl::bit_cast<u64>(entry_point));
+     ASSERT_FALSE("segfault");
+ }
+
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 339e2c59..59862d1e 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -421,9 +421,27 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto marker = std::make_tuple(ctx.block.Location(), inst->GetName());
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, fastmem_location, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
++        // Register the data access as a fault patch, like the fastmem path.
++        // Without this, a fault on the inline load (for example a table
++        // entry whose host page was unmapped by the embedding emulator)
++        // reaches FastmemCallback with no patch entry and aborts. Returning
++        // the fallback keeps the instruction on the slow path, where the
++        // memory callbacks produce a guest fault instead. No recompile:
++        // page-table emission does not consult fastmem markers.
++        ctx.ebi.fastmem_patch_info.emplace(
++            fastmem_location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = marker,
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = false,
++            });
+
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+         code.l(*fallback);
+         code.MOV(Xscratch0, Xaddr);
+         EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+@@ -461,9 +479,22 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto fastmem_location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto marker = std::make_tuple(ctx.block.Location(), inst->GetName());
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, fastmem_location, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
++        // Register the data access as a fault patch, like the fastmem path.
++        // See InlinePageTableEmitReadMemory for the rationale.
++        ctx.ebi.fastmem_patch_info.emplace(
++            fastmem_location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = marker,
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = false,
++            });
+
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+         code.l(*fallback);
+         if constexpr (bitsize == 128) {
+             code.MOV(Xscratch0, Xaddr);

@@ -18,6 +18,7 @@
 #include <renderer/vulkan/pipeline_cache.h>
 
 #include <renderer/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
@@ -1203,33 +1204,29 @@ AttributeFetch attribute_fetch(const SceGxmVertexAttribute &attribute, shader::u
 }
 } // namespace
 
-vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(const ProgramBinding &vertex_program) {
-    // pointer to these objects are returned (so it needs to be static)
-    // and each thread needs one (hence the thread_local)
-    static thread_local std::vector<vk::VertexInputBindingDescription> binding_descr;
-    static thread_local std::vector<vk::VertexInputAttributeDescription> attr_descr;
-    binding_descr.clear();
-    attr_descr.clear();
-
-    // Vertex attributes.
-    VertexProgram *vkvert = vertex_program.vertex_program.get();
-
+std::shared_ptr<const VertexInputLayout> PipelineCache::create_vertex_input(const ProgramBinding &vertex_program) const {
+    auto input = std::make_shared<VertexInputLayout>();
+    const VertexProgram *vkvert = vertex_program.vertex_program.get();
+    const auto active = [&](const SceGxmVertexAttribute &attribute) {
+        return attribute.streamIndex < SCE_GXM_MAX_VERTEX_STREAMS && attribute.streamIndex < vertex_program.streams.size()
+            && vkvert->attribute_infos.contains(attribute.regIndex);
+    };
     uint32_t used_streams = 0;
-    for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
-        if (vkvert->attribute_infos.contains(attribute.regIndex))
-            used_streams |= (1 << attribute.streamIndex);
+    for (const auto &attribute : vertex_program.attributes) {
+        if (active(attribute))
+            used_streams |= 1u << attribute.streamIndex;
     }
-    std::array<VertexStreamLayout, SCE_GXM_MAX_VERTEX_STREAMS> layouts;
-    for (uint32_t stream_index = 0; stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
-        if (used_streams & (1 << stream_index))
-            layouts[stream_index] = vertex_stream_layout(vertex_program, stream_index);
-    }
+    // Preserve sparse stream indices. The draw binds through the highest active stream.
+    auto &layouts = input->streams;
+    layouts.resize(std::bit_width(used_streams));
+    for (uint32_t i = 0; i < layouts.size(); ++i)
+        layouts[i] = vertex_stream_layout(vertex_program, i);
 
     const bool attribute_bindings = needs_attribute_bindings(vertex_program);
     const auto add_binding = [&](uint32_t binding, uint32_t stream_index) {
         const SceGxmVertexStream &stream = vertex_program.streams[stream_index];
         const bool is_instanced = gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource));
-        binding_descr.push_back(vk::VertexInputBindingDescription{
+        input->bindings.push_back(vk::VertexInputBindingDescription{
             .binding = binding,
             .stride = layouts[stream_index].stride,
             .inputRate = is_instanced ? vk::VertexInputRate::eInstance : vk::VertexInputRate::eVertex });
@@ -1237,7 +1234,7 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 
     for (size_t a = 0; a < vertex_program.attributes.size(); a++) {
         const SceGxmVertexAttribute &attribute = vertex_program.attributes[a];
-        if (!vkvert->attribute_infos.contains(attribute.regIndex))
+        if (!active(attribute))
             continue;
 
         const shader::usse::AttributeInformation &info = vkvert->attribute_infos.at(attribute.regIndex);
@@ -1245,13 +1242,15 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 
         uint32_t binding = attribute.streamIndex;
         if (attribute_bindings) {
-            binding = static_cast<uint32_t>(binding_descr.size());
+            binding = static_cast<uint32_t>(input->bindings.size());
             add_binding(binding, attribute.streamIndex);
         }
 
         const uint32_t offset = a < VertexStreamLayout::MAX_ATTRIBUTES ? layouts[attribute.streamIndex].offsets[a] : attribute.offset;
+        if (attribute_bindings)
+            input->attribute_bindings.push_back({ attribute.streamIndex, offset });
         for (uint32_t i = 0; i < fetch.array_size; i++) {
-            attr_descr.push_back(vk::VertexInputAttributeDescription{
+            input->attributes.push_back(vk::VertexInputAttributeDescription{
                 .location = info.location + i,
                 .binding = binding,
                 .format = fetch.format,
@@ -1266,10 +1265,7 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
         }
     }
 
-    vk::PipelineVertexInputStateCreateInfo vertex_input{};
-    vertex_input.setVertexBindingDescriptions(binding_descr);
-    vertex_input.setVertexAttributeDescriptions(attr_descr);
-    return vertex_input;
+    return input;
 }
 
 bool PipelineCache::needs_attribute_bindings(const ProgramBinding &vertex_program) const {
@@ -1401,8 +1397,10 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding.fragment_program.get());
 
-    // the vertex input state must be computed before shader are retrieved in case symbols are stripped
-    const vk::PipelineVertexInputStateCreateInfo vertex_input = get_vertex_input_state(vertex_program_binding);
+    const auto &layout = *vertex_program_binding.vertex_input;
+    vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.setVertexBindingDescriptions(layout.bindings);
+    vertex_input.setVertexAttributeDescriptions(layout.attributes);
 
     const bool use_shader_interlock = state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
     const bool with_raw_attachment = state.features.preserve_f16_nan_as_u16 && !use_shader_interlock && record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16 && has_color_surface_data;
@@ -1766,24 +1764,22 @@ void PipelineCache::bisect_pipeline_failure(const vk::GraphicsPipelineCreateInfo
 
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem, bool vertex_store_pass) {
     const GxmRecordState &record = context.record;
+    // One hash per retrieve. A second raw-record hash used to feed only the
+    // redundant-compile statistic; hits are counted directly instead.
     uint64_t key = hash_pipeline_record(record);
-    uint64_t raw_key = XXH3_64bits(&record, record_pipeline_len);
 
     // add the hash of the blending
     const std::shared_ptr<ProgramBinding> &fragment_program_binding = record.fragment_program_binding;
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding->fragment_program.get());
     key ^= fragment_program.blending_hash;
-    raw_key ^= fragment_program.blending_hash;
 
     // add the hash of the attribute and stream layout
     const std::shared_ptr<ProgramBinding> &vertex_program_binding = record.vertex_program_binding;
     key ^= vertex_program_binding->key_hash;
-    raw_key ^= vertex_program_binding->key_hash;
 
     // and also add the primitive type
     key ^= static_cast<uint64_t>(type);
-    raw_key ^= static_cast<uint64_t>(type);
 
     uint64_t variant_bits = 0;
     const SceGxmProgram *key_fragment_gxp = fragment_program_binding->program();
@@ -1793,18 +1789,13 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (key_one_channel > 0)
         variant_bits |= static_cast<uint64_t>(key_one_channel) << 48;
     key ^= variant_bits;
-    raw_key ^= variant_bits;
-    if (vertex_store_pass) {
+    if (vertex_store_pass)
         key ^= 0x9E3779B97F4A7C15ull;
-        raw_key ^= 0x9E3779B97F4A7C15ull;
-    }
 
     const uint32_t cast_units = context.curr_frag_ublock.cast_sampler_bits | context.curr_frag_ublock.cast_phase_bits | context.curr_frag_ublock.raw_cast_bits;
     const bool has_casts = (cast_units & fragment_program_binding->fragment_program->textures_used.to_ulong()) != 0;
-    if (has_casts) {
+    if (has_casts)
         key ^= 0xC2B2AE3D27D4EB4Full;
-        raw_key ^= 0xC2B2AE3D27D4EB4Full;
-    }
 
     // can't use constexpr because of apple clang...
     const vk::Pipeline pipeline_compiling = std::bit_cast<vk::Pipeline, uint64_t>(~0ULL);
@@ -1819,12 +1810,12 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         if (it->second != nullptr) {
             if (it->second == pipeline_failed)
                 return nullptr;
-            if (raw_pipeline_keys_seen.insert(raw_key).second)
-                state.pipelines_redundant_avoided++;
+            state.pipelines_redundant_avoided++;
             if (it->second == pipeline_compiling) {
                 // a worker is compiling it for an earlier draw (a draw that must not be skipped waits for it)
                 if (!use_async_compilation || !must_not_skip_draw(record, consider_for_async))
                     return nullptr;
+                const SlowOperation wait_time(context.scene_start_us != 0, "pipeline_wait");
                 while (it->second == pipeline_compiling)
                     std::this_thread::yield();
                 return it->second == pipeline_failed ? nullptr : it->second;
@@ -1836,7 +1827,6 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         // the pipeline hash was not in the cache;
         it = pipelines.insert({ key, pipeline_compiling }).first;
     }
-    raw_pipeline_keys_seen.insert(raw_key);
 
     // get the correct renderpass here
     const SceGxmProgram *gxm_fragment_shader = fragment_program_binding->program();
@@ -1914,6 +1904,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (compile_pipeline_async && probe_before_defer && support_cache_only_creation) {
         // the driver can already hold this pipeline, for example the same shaders with other render state, and then
         // hands it over without compiling
+        const SlowOperation probe_time(context.scene_start_us != 0, "pipeline_probe");
         const vk::Pipeline probed = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
         if (probed) {
             next_pipeline_cache_save = now_s() + pipeline_cache_save_delay;
@@ -1943,7 +1934,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
 
         return nullptr;
     } else {
-        // can't wait, compile it right now
+        const SlowOperation compile_time(context.scene_start_us != 0, "pipeline_compile");
         vk::Pipeline result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
 
         const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();

@@ -31,10 +31,14 @@
 #include <overlay/display_manager.h>
 #include <overlay/shader_precompile_progress.h>
 #include <util/log.h>
+#include <util/perf_log.h>
 
 #include <atomic>
 #include <memory>
 #include <thread>
+#ifdef __linux__
+#include <time.h>
+#endif
 
 #ifdef TRACY_ENABLE
 #include <tracy/Tracy.hpp>
@@ -139,7 +143,12 @@ static Command *replay_macrotile_scene(renderer::State &state, const FeatureStat
     return end;
 }
 
-static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
+struct BatchTimings {
+    int64_t queue_us = 0;
+    int64_t sync_us = 0;
+};
+
+static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list, BatchTimings *timings) {
     using CommandHandlerFunc = decltype(cmd_handle_set_context);
 
     const static std::map<CommandOpcode, CommandHandlerFunc *> handlers = {
@@ -222,7 +231,11 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
             CommandHelper helper(cmd);
             state.last_cmd_opcode.store(static_cast<int>(cmd->opcode), std::memory_order_relaxed); // seq-249
             state.last_cmd_epoch_ms.store(coarse_now_ms(), std::memory_order_relaxed);
+            const bool measure_wait = timings && cmd->opcode == CommandOpcode::WaitSyncObject;
+            const int64_t wait_start = measure_wait ? perf_log::now_us() : 0;
             handler_fn(state, mem, config, helper, features, command_list.context);
+            if (measure_wait)
+                timings->sync_us += perf_log::now_us() - wait_start;
             if (macrotile_scene_replay && cmd->opcode == CommandOpcode::SetContext && state.current_backend == Backend::Vulkan && command_list.context)
                 macrotile_scene_end = replay_macrotile_scene(state, features, mem, config, command_list, cmd, handler_table);
         }
@@ -247,7 +260,7 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
         reinterpret_cast<vulkan::VKContext *>(command_list.context)->macrotile_replay_end();
 }
 
-void process_batches(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms) {
+void process_batches(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms, BatchTimings *timings) {
     auto max_time = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + max_wait_ms;
 
     while (!state.should_display) {
@@ -258,10 +271,14 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
         if (state.async_flip_requested.load(std::memory_order_relaxed))
             return;
 
-        // Try to wait for a batch (about 2 or 3ms, game should be fast for this)
-        auto cmd_list = state.command_buffer_queue.top(3000);
+        // Keep a blocked list at the front. The renderer is the only consumer.
+        const int64_t queue_start = timings ? perf_log::now_us() : 0;
+        CommandList cmd_list{};
+        const bool available = state.command_buffer_queue.peek(cmd_list, 3000);
+        if (timings)
+            timings->queue_us += perf_log::now_us() - queue_start;
 
-        if (!cmd_list || !is_cmd_ready(mem, *cmd_list)) {
+        if (!available || !is_cmd_ready(mem, cmd_list)) {
             // beginning of the game or homebrew not using gxm
             if (state.context == nullptr)
                 return;
@@ -271,9 +288,13 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
                 return;
 
             renderer::SyncWaitResult wait_result = renderer::SyncWaitResult::TimedOut;
-            if (cmd_list)
-                wait_result = wait_cmd(mem, *cmd_list);
-            if (!cmd_list || wait_result != renderer::SyncWaitResult::Ready) {
+            if (available) {
+                const int64_t wait_start = timings ? perf_log::now_us() : 0;
+                wait_result = wait_cmd(mem, cmd_list);
+                if (timings)
+                    timings->sync_us += perf_log::now_us() - wait_start;
+            }
+            if (!available || wait_result != renderer::SyncWaitResult::Ready) {
                 if (wait_result == renderer::SyncWaitResult::Shutdown)
                     return;
 
@@ -290,14 +311,25 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
             }
         }
 
-        state.command_buffer_queue.pop();
-        process_batch(state, features, mem, config, *cmd_list);
+        if (!state.command_buffer_queue.discard_front())
+            return;
+        process_batch(state, features, mem, config, cmd_list, timings);
     }
 }
 
 void reset_command_list(CommandList &command_list) {
     command_list.first = nullptr;
     command_list.last = nullptr;
+}
+
+// The thread clock excludes time asleep or preempted during process_batches.
+static int64_t render_cpu_us() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return static_cast<int64_t>(ts.tv_sec) * 1'000'000 + ts.tv_nsec / 1000;
+#endif
+    return -1;
 }
 
 static void render_loop(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
@@ -369,7 +401,13 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             if (!state.set_current())
                 break;
 
-            process_batches(state, state.features, mem, config, 500);
+            const bool measure = perf_log::enabled();
+            BatchTimings timings;
+            const int64_t start = measure ? perf_log::now_us() : 0;
+            const int64_t cpu_start = measure ? render_cpu_us() : -1;
+            process_batches(state, state.features, mem, config, 500, measure ? &timings : nullptr);
+            const int64_t cpu_end = cpu_start >= 0 ? render_cpu_us() : -1;
+            const int64_t commands_done = measure ? perf_log::now_us() : 0;
 
             if (state.render_abort.load(std::memory_order_relaxed))
                 break;
@@ -393,6 +431,14 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             state.render_frame(display, gxm, mem);
             state.swap_window();
             state.async_flip_requested.store(false, std::memory_order_relaxed);
+            if (measure) {
+                // A loop may present an overlay without a guest frame.
+                const int64_t commands_us = commands_done - start - timings.queue_us - timings.sync_us;
+                perf_log::write("render_loop", "steady_us,queue_us,sync_us,commands_us,display_us",
+                    fmt::format("{},{},{},{},{}", start, timings.queue_us, timings.sync_us, commands_us, perf_log::now_us() - commands_done));
+                if (cpu_start >= 0 && cpu_end >= cpu_start)
+                    perf_log::write("render_cpu", "steady_us,batch_cpu_us", fmt::format("{},{}", start, cpu_end - cpu_start));
+            }
 
 #ifdef TRACY_ENABLE
             FrameMark;

@@ -60,6 +60,7 @@ static constexpr int64_t VBLANK_PERIOD_NS = 16'683'333;
 static constexpr int predict_threshold = 3;
 static constexpr int max_expected_swapchain_size = 6;
 
+#ifdef _WIN32
 struct ProcSample {
     uint64_t page_faults = 0;
     uint64_t working_set_mb = 0;
@@ -123,6 +124,7 @@ static void freeze_watchdog_thread(EmuEnvState &emuenv) {
         prev = now;
     }
 }
+#endif
 
 static void wake_half_vblank_waiters(DisplayState &display) {
     std::vector<ThreadStatePtr> ready;
@@ -145,11 +147,22 @@ static void wake_half_vblank_waiters(DisplayState &display) {
 
 static void vblank_sync_thread(EmuEnvState &emuenv) {
     DisplayState &display = emuenv.display;
+    // The freeze watchdog samples Windows counters only. On other platforms
+    // it woke every 10 ms to produce zeros, so it runs on Windows only.
+#ifdef _WIN32
     std::thread watchdog(freeze_watchdog_thread, std::ref(emuenv));
+#endif
 
     const cheat::JitInvalidate invalidate_jit = [&emuenv](uint32_t address, size_t size) {
         emuenv.kernel.invalidate_jit_cache(address, size);
     };
+
+    // Absolute steady-clock schedule. The previous code paced against
+    // system_clock phase, so wall-clock adjustments shifted vblank timing
+    // and relative sleeps accumulated overshoot. Missed ticks are skipped:
+    // vblank_count still increments once per loop body, as before.
+    const auto period = std::chrono::nanoseconds(VBLANK_PERIOD_NS);
+    auto deadline = std::chrono::steady_clock::now() + period;
 
     while (!display.abort.load()) {
         std::vector<ThreadStatePtr> vblank_ready;
@@ -517,22 +530,23 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
             }
         }
 
-        const auto time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        const auto time_left = VBLANK_PERIOD_NS - (time_ns % VBLANK_PERIOD_NS);
         if (display.fps_hack) {
-            if (time_left > VBLANK_PERIOD_NS / 2) {
-                std::this_thread::sleep_for(std::chrono::nanoseconds(time_left - VBLANK_PERIOD_NS / 2));
+            const auto half_deadline = deadline - period / 2;
+            if (std::chrono::steady_clock::now() < half_deadline) {
+                std::this_thread::sleep_until(half_deadline);
                 wake_half_vblank_waiters(display);
             }
-            const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-            if (time_ns + time_left > now_ns)
-                std::this_thread::sleep_for(std::chrono::nanoseconds(time_ns + time_left - now_ns));
-        } else {
-            std::this_thread::sleep_for(std::chrono::nanoseconds(time_left));
         }
+        if (std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_until(deadline);
+        deadline += period;
+        while (deadline <= std::chrono::steady_clock::now())
+            deadline += period;
     }
 
+#ifdef _WIN32
     watchdog.join();
+#endif
 }
 
 void start_sync_thread(EmuEnvState &emuenv) {

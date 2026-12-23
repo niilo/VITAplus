@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cpu/functions.h>
 #include <renderer/profile.h>
+#include <renderer/slow_operation.h>
 #include <renderer/texture_cache.h>
 
 #include <gxm/functions.h>
@@ -27,6 +28,7 @@
 #include <mem/ptr.h>
 #include <util/align.h>
 #include <util/log.h>
+#include <util/perf_log.h>
 
 #include <algorithm>
 #include <cstring>
@@ -522,10 +524,18 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
         if (total_size > 0) {
             constexpr uint32_t staging_pad = 0x4000; // absorb minor decode overshoot past texture_size
-            texture_staging.assign(static_cast<size_t>(total_size) + staging_pad, 0);
+            const size_t needed = static_cast<size_t>(total_size) + staging_pad;
+            if (texture_staging.size() < needed)
+                texture_staging.resize(needed);
             const uint32_t copied = safe_copy_guest_range(mem, data.address(), texture_staging.data(), total_size);
-            if (copied < total_size)
+            if (copied < total_size) {
+                // only the short-copy tail needs zeroes; the guest copy
+                // overwrites everything else, so a full assign(needed, 0)
+                // per upload was pure waste on dynamic textures
+                std::fill(texture_staging.begin() + copied, texture_staging.begin() + total_size, 0);
                 LOG_WARN_ONCE("upload_texture: guest texture 0x{:08X} size 0x{:X}: only 0x{:X} bytes readable (page-table buffer boundary) — tail zero-filled", data.address(), total_size, copied);
+            }
+            std::fill(texture_staging.begin() + total_size, texture_staging.begin() + needed, 0);
             texture_data = texture_staging.data();
         }
     }
@@ -746,10 +756,15 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
 
         if (texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
-            // Convert data to linear layout
-            texture_pixels_lineared.resize(pixels_per_stride * memory_height * bytes_per_pixel);
+            const int64_t layout_start = measure_frame ? perf_log::now_us() : 0;
+            // BC1 and BC4 use half a byte per pixel. Size the intermediate
+            // buffer by the compressed blocks that the conversion writes.
+            const bool compressed_blocks = is_swizzled && gxm::is_bcn_format(base_format);
+            texture_pixels_lineared.resize(compressed_blocks
+                    ? get_compressed_size(base_format, pixels_per_stride, memory_height)
+                    : pixels_per_stride * memory_height * bytes_per_pixel);
 
-            if (is_swizzled && gxm::is_bcn_format(base_format))
+            if (compressed_blocks)
                 // just unswizzle the blocks
                 resolve_z_order_compressed_texture(base_format, texture_pixels_lineared.data(), pixels, pixels_per_stride, memory_height);
             else if (is_swizzled)
@@ -760,6 +775,8 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
                     static_cast<std::uint8_t>(bpp));
 
             pixels = texture_pixels_lineared.data();
+            if (measure_frame)
+                frame_stats.layout_us += perf_log::now_us() - layout_start;
         }
 
         if (!support_dxt && gxm::is_bcn_format(base_format)) {
@@ -860,6 +877,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     if (paletted)
         texture_repr[3] = (texture_repr[3] & ~0x03FFFFFFu) | (static_cast<uint32_t>(palette_hash) & 0x03FFFFFFu);
     auto gxm_it = texture_lookup.find(texture_repr);
+    if (measure_frame)
+        ++frame_stats.lookups;
     if (gxm_it != texture_lookup.end())
         // we found the texture in the cache
         cached_gxm_texture_index = gxm_it->second->index;
@@ -869,6 +888,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     TextureCacheInfo *info;
     if (cached_gxm_texture_index == -1) {
+        if (measure_frame)
+            ++frame_stats.misses;
         // Texture not found in cache.
         // track the WHOLE mip chain, not just the first level
         uint32_t texture_size = gxm::texture_size(gxm_texture);
@@ -919,6 +940,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             forget_content(*info);
             if (info->texture_size > 0) {
                 // Cache is full.
+                if (measure_frame)
+                    ++frame_stats.evictions;
                 LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
                 erase_key(*info);
             }
@@ -1006,7 +1029,9 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     select(index, gxm_texture);
 
+    const int64_t upload_start = measure_frame && upload ? perf_log::now_us() : 0;
     if (configure) {
+        const SlowOperation configure_time(measure_frame, "texture_config");
         bool need_configure = true;
 
         if (importing_texture)
@@ -1022,12 +1047,16 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         if (export_textures && !importing_texture)
             export_select(gxm_texture);
 
-        if (importing_texture)
-            import_upload_texture();
-        else
-            upload_texture(gxm_texture, mem);
+        {
+            const SlowOperation upload_time(measure_frame, "texture_upload");
+            if (importing_texture)
+                import_upload_texture();
+            else
+                upload_texture(gxm_texture, mem);
+        }
 
         if (!info->use_hash) {
+            const SlowOperation protect_time(measure_frame, "texture_protect");
             info->dirty = false;
             add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
                 if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
@@ -1038,11 +1067,20 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             });
         }
 
-        upload_done();
+        {
+            const SlowOperation finish_time(measure_frame, "texture_finish");
+            upload_done();
+        }
         if (export_textures && !importing_texture)
             export_done();
         if (importing_texture)
             import_done();
+
+        if (measure_frame) {
+            ++frame_stats.uploads;
+            frame_stats.source_bytes += info->texture_size;
+            frame_stats.upload_us += perf_log::now_us() - upload_start;
+        }
 
         if (info->use_hash && !import_textures && !export_textures)
             remember_content(*info);

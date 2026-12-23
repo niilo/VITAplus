@@ -1,11 +1,34 @@
 """Regression checks for development APK update compatibility."""
 
+import io
+from pathlib import Path
+import tempfile
 import unittest
+import zipfile
 
-from dev_apk import CERTIFICATE_SHA256, RELEASE_CERTIFICATE_SHA256, RELEASE_PACKAGE, ISOLATED_CERTIFICATE_SHA256, PACKAGE, ISOLATED_PACKAGE, apk_identity, verify_dev_identity, verify_isolated_identity, verify_release_identity
+from dev_apk import CERTIFICATE_SHA256, RELEASE_CERTIFICATE_SHA256, RELEASE_PACKAGE, ISOLATED_CERTIFICATE_SHA256, PACKAGE, ISOLATED_PACKAGE, apk_identity, verify_builtin_shaders, verify_dev_identity, verify_isolated_identity, verify_release_identity
 
 
 class DevApkTests(unittest.TestCase):
+    def test_shader_must_be_compiled_and_packaged(self):
+        with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            folder = Path(tmp)
+            (folder / "test.comp").touch()
+            binary = folder / "test.comp.spv"
+            with self.assertRaisesRegex(ValueError, "Missing compiled"):
+                verify_builtin_shaders(archive, folder)
+            binary.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "Invalid SPIR-V"):
+                verify_builtin_shaders(archive, folder)
+            binary.write_bytes(b"\x03\x02\x23\x07" + bytes(16))
+            with self.assertRaisesRegex(ValueError, "in APK"):
+                verify_builtin_shaders(archive, folder)
+            archive.writestr("assets/shaders-builtin/vulkan/" + binary.name, binary.read_bytes())
+            verify_builtin_shaders(archive, folder)
+            binary.write_bytes(binary.read_bytes() + bytes(4))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                verify_builtin_shaders(archive, folder)
+
     def identity(self, package=PACKAGE, code=103708, certificate=CERTIFICATE_SHA256):
         return apk_identity(
             f"package: name='{package}' versionCode='{code}' versionName='v1.3.7-dev.8'\n",

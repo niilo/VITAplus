@@ -71,6 +71,8 @@ struct MemArenaPin {
 
 struct MemState {
     std::mutex generation_mutex;
+    // A thread can retain a stack or TLS block after its guest arena is gone.
+    uint64_t arena_generation = 0;
     std::mutex protect_mutex;
 
     uint32_t host_page_size = 0;
@@ -85,6 +87,14 @@ struct MemState {
 
     bool use_page_table = false;
     PageTable page_table;
+
+    // The JIT treats null entries as requests to use its memory callbacks.
+    // Native callers must still address the protected arena for those pages.
+    PagePtr page_base(Address addr) const {
+        const auto base = page_table[addr / KiB(4)];
+        return base ? base : memory.get();
+    }
+
     std::vector<MemArenaPin> arena_pins;
     std::map<uint64_t, MemExternalMapping, std::greater<>> external_mapping;
     mutable std::mutex external_mapping_mutex;

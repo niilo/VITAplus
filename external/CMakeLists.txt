@@ -129,6 +129,31 @@ set(DYNARMIC_NO_BUNDLED_FMT ON CACHE BOOL "")
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "")
 add_subdirectory(dynarmic)
 
+if(ARCHITECTURE STREQUAL "arm64")
+	# Apply the page table fault fix to build copies. Keep the upstream checkout clean.
+	find_package(Git REQUIRED)
+	set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/dynarmic-page-table.patch")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch_file}")
+	set(patch_dir "${CMAKE_CURRENT_BINARY_DIR}/dynarmic-arm64")
+	set(arm64_sources address_space.cpp emit_arm64_memory.cpp)
+	foreach(source IN LISTS arm64_sources)
+		set(original "${CMAKE_CURRENT_SOURCE_DIR}/dynarmic/src/dynarmic/backend/arm64/${source}")
+		configure_file("${original}" "${patch_dir}/input/${source}" COPYONLY)
+		set_source_files_properties("${original}" TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY TRUE)
+	endforeach()
+	# Run Git outside the source repository even when the build directory is inside it.
+	execute_process(
+		COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${patch_dir}"
+			"${GIT_EXECUTABLE}" apply --no-index -p5 "${patch_file}"
+		WORKING_DIRECTORY "${patch_dir}/input"
+		COMMAND_ERROR_IS_FATAL ANY
+	)
+	foreach(source IN LISTS arm64_sources)
+		file(COPY_FILE "${patch_dir}/input/${source}" "${patch_dir}/${source}" ONLY_IF_DIFFERENT)
+		target_sources(dynarmic PRIVATE "${patch_dir}/${source}")
+	endforeach()
+endif()
+
 if(MSVC)
 	if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 		get_target_property(MCL_COMPILE_OPTIONS mcl COMPILE_OPTIONS)

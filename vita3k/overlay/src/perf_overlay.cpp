@@ -62,19 +62,21 @@ void perf_overlay::set_position(screen_quadrant quadrant) {
 void perf_overlay::set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps,
     uint32_t max_fps, uint32_t ms_per_frame,
     const float *fps_values, uint32_t fps_values_count,
-    uint32_t fps_offset) {
+    uint32_t fps_offset, uint32_t display_fps) {
     const bool changed = (m_fps != fps || m_avg_fps != avg_fps
         || m_min_fps != min_fps || m_max_fps != max_fps
         || m_ms_per_frame != ms_per_frame);
 
+    const bool display_changed = m_display_fps != display_fps;
+    m_display_fps = display_fps;
     m_fps = fps;
     m_avg_fps = avg_fps;
     m_min_fps = min_fps;
     m_max_fps = max_fps;
     m_ms_per_frame = ms_per_frame;
 
-    if (changed || m_force_repaint) {
-        if (m_graph_enabled && fps_values && fps_values_count > 0) {
+    if (changed || display_changed || m_force_repaint) {
+        if ((changed || m_force_repaint) && m_graph_enabled && fps_values && fps_values_count > 0) {
             m_fps_graph.record_datapoint(static_cast<float>(fps), true);
             m_fps_graph.set_title(fmt::format("Framerate: {:04.1f}", static_cast<float>(fps)).c_str());
         }
@@ -85,23 +87,18 @@ void perf_overlay::set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps
 }
 
 void perf_overlay::update_text() {
-    std::string text;
-
-    switch (m_detail) {
-    case perf_detail_level::minimum:
-        text = fmt::format("FPS: {}", m_fps);
-        break;
-    case perf_detail_level::low:
-        text = fmt::format("FPS: {} ({} ms)", m_fps, m_ms_per_frame);
-        break;
-    case perf_detail_level::medium:
-    case perf_detail_level::maximum:
-        text = fmt::format("FPS: {} ({} ms)\n"
-                           "Avg: {}  Min: {}  Max: {}",
-            m_fps, m_ms_per_frame,
-            m_avg_fps, m_min_fps, m_max_fps);
-        break;
-    }
+#ifdef __ANDROID__
+    std::string text = fmt::format("Guest {} FPS", m_fps);
+#else
+    std::string text = fmt::format("FPS: {}", m_fps);
+#endif
+    if (m_detail != perf_detail_level::minimum)
+        text += fmt::format(" ({} ms)", m_ms_per_frame);
+    if (m_detail >= perf_detail_level::medium)
+        text += fmt::format("\nAvg: {}  Min: {}  Max: {}", m_avg_fps, m_min_fps, m_max_fps);
+#ifdef __ANDROID__
+    text += m_display_fps ? fmt::format("\nDisplay {} FPS", m_display_fps) : "\nDisplay --";
+#endif
 
     m_body.set_text(text);
     m_body.auto_resize();

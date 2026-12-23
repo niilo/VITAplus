@@ -88,7 +88,7 @@ std::vector<uint32_t> State::dump_frame_on_render_thread(DisplayState &display, 
     }
 }
 
-void State::update_overlays() {
+void State::update_overlays(uint32_t display_fps) {
     if (!overlay_manager)
         return;
 
@@ -102,7 +102,7 @@ void State::update_overlays() {
             if (current_backend == Backend::Vulkan) {
                 constexpr bool log_pipeline_bursts = false;
                 if constexpr (log_pipeline_bursts)
-                    LOG_INFO("[PIPELINE] {} pipeline(s) compiled in this burst ({} since this notice began); key normalisation has avoided {} redundant compile(s) so far this session", newly_compiled, m_shaders_compiled_count, pipelines_redundant_avoided);
+                    LOG_INFO("[PIPELINE] {} pipeline(s) compiled in this burst ({} since this notice began); pipeline cache hits have avoided {} compile(s) so far this session", newly_compiled, m_shaders_compiled_count, pipelines_redundant_avoided);
             }
 
             auto notice = overlay_manager->get<overlay::shader_compile_notice>();
@@ -140,7 +140,7 @@ void State::update_overlays() {
         perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
             perf_overlay.max_fps, perf_overlay.ms_per_frame,
             perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset);
+            perf_overlay.current_fps_offset, display_fps);
     } else {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (perf)

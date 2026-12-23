@@ -178,7 +178,7 @@ struct State {
 
     PerformanceOverlayState perf_overlay;
 
-    void update_overlays();
+    void update_overlays(uint32_t display_fps = 0);
     void init_overlay_font_dirs();
 
     virtual bool init() = 0;

@@ -40,6 +40,7 @@
 #include <util/android_driver.h>
 #include <util/log.h>
 #include <util/mem_snapshot.h>
+#include <util/perf_log.h>
 #include <vkutil/vkutil.h>
 
 #include <overlay/display_manager.h>
@@ -725,7 +726,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_external_memory = false;
         bool support_shader_interlock = false;
         bool support_float_controls = false;
-        const std::map<std::string_view, bool *> optional_extensions = {
+        std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
             { vk::KHRDedicatedAllocationExtensionName, &support_dedicated_allocations },
@@ -764,6 +765,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, &support_unix_fd_import },
 #endif
         };
+
+#ifdef __ANDROID__
+        // The performance overlay can be turned on after device creation.
+        optional_extensions.emplace(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, &screen_renderer.supports_display_timing);
+#endif
 
         std::string available_extensions;
         uint32_t available_extension_count = 0;
@@ -1073,6 +1079,10 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         default_image.sampler = device.createSampler(sampler_info);
     }
 
+    gpu_timestamp_bits = physical_device.getQueueFamilyProperties()[general_family_index].timestampValidBits;
+    LOG_INFO("Vulkan GPU timing: timestampValidBits={} timestampPeriod={} ns", gpu_timestamp_bits,
+        physical_device_properties.limits.timestampPeriod);
+
     // create the frame objects
     for (int i = 0; i < MAX_FRAMES_RENDERING; i++) {
         FrameObject &frame = frames[i];
@@ -1356,6 +1366,13 @@ void VKState::cleanup() {
     frame_descriptor_pools.clear();
 
     for (int i = 0; i < MAX_FRAMES_RENDERING; i++) {
+        if (frames[i].gpu_query_pool) {
+            device.destroyQueryPool(frames[i].gpu_query_pool);
+            frames[i].gpu_query_pool = nullptr;
+        }
+        frames[i].gpu_segments.clear();
+        frames[i].gpu_segments_submitted = 0;
+        frames[i].gpu_segments_skipped = 0;
         device.destroy(frames[i].render_pool);
         frames[i].render_pool = nullptr;
         device.destroy(frames[i].prerender_pool);
@@ -1408,7 +1425,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         frame = display.next_rendered_frame;
     }
 
-    update_overlays();
+    const uint32_t display_fps = perf_overlay.enabled && screen_renderer.supports_display_timing
+        ? screen_renderer.display_rate.reported_fps(static_cast<uint64_t>(perf_log::now_us()) * 1000)
+        : 0;
+    update_overlays(display_fps);
     bool has_overlays = false;
     if (overlay_manager) {
         overlay_manager->lock_shared();

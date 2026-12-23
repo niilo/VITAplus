@@ -21,10 +21,13 @@
 
 #include <chrono>
 #include <deque>
+#include <optional>
 #include <renderer/types.h>
+#include <renderer/vulkan/render_pass_stats.h>
 #include <shader/uniform_block.h>
 #include <unordered_map>
 #include <utility>
+#include <util/gpu_timing.h>
 #include <vkutil/objects.h>
 
 struct MemState;
@@ -46,7 +49,7 @@ constexpr bool is_frame_timestamp_in_flight(const uint64_t frame_timestamp, cons
 struct TextureStagingBuffer {
     vkutil::Buffer buffer;
     uint32_t used_so_far = 0;
-    uint64_t scene_timestamp = ~0;
+    uint64_t submit_serial = 0;
     uint64_t frame_timestamp = ~0;
     vk::Fence waiting_fence;
 };
@@ -83,8 +86,17 @@ struct VKTextureCache : public TextureCache {
 
     TextureStagingBuffer staging_buffers[NB_TEXTURE_STAGING_BUFFERS];
     uint32_t staging_idx = 0;
-    uint64_t last_waited_scene = 0;
-    uint64_t current_scene_timestamp;
+    uint32_t upload_idx = 0;
+    uint64_t last_waited_serial = 0;
+    struct UploadStats {
+        uint32_t tail_reuses = 0;
+        uint32_t allocations = 0;
+        uint32_t waits = 0;
+        uint32_t flushes = 0;
+        int64_t wait_us = 0;
+        int64_t allocation_us = 0;
+        int64_t image_us = 0;
+    } upload_stats;
 
     std::array<TextureCacheEntry, TextureCacheSize> textures;
     std::vector<vk::Sampler> samplers;
@@ -127,6 +139,28 @@ struct FrameDescriptor {
 };
 
 struct FrameObject {
+    // GPU time of each recording, for the perf-log "gpu_segments" channel.
+    static constexpr uint32_t GPU_SEGMENT_CAPACITY = 1024;
+    static constexpr uint32_t GPU_QUERY_CAPACITY = GPU_SEGMENT_CAPACITY * gpu_timing::phase_query_count;
+    struct PhaseCounts : RenderPassStats {
+        uint32_t pipeline_changes = 0;
+        uint32_t visibility_ranges = 0;
+        bool surface_sync = false;
+    };
+    struct GpuSegment {
+        int64_t start_us;
+        uint32_t draws = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        PhaseCounts counts{};
+    };
+    vk::QueryPool gpu_query_pool;
+    std::vector<GpuSegment> gpu_segments;
+    uint64_t gpu_frame_timestamp = 0;
+    uint32_t gpu_query_stride = 2;
+    uint32_t gpu_segments_submitted = 0;
+    uint32_t gpu_segments_skipped = 0;
+
     vk::CommandPool render_pool;
     // we need to have a specific prerender pool because prerender command buffer
     // can be reset if we use too many new textures at once
@@ -303,6 +337,14 @@ struct VKContext : public renderer::Context {
 
     bool scene_wrote_depth = false;
     bool scene_has_drawn = false;
+    // Draw calls and the host start time of the current recording, for the
+    // perf-log "scenes" channel. The counter is incremented on every draw
+    // call, also when the setting is off.
+    uint32_t scene_draw_calls = 0;
+    int64_t scene_start_us = 0;
+    // Query index of the current recording's start timestamp, or -1.
+    int32_t gpu_query_index = -1;
+    std::optional<FrameObject::PhaseCounts> gpu_phases;
     bool gxmscene_viewport_logged = false;
     float surface_downscale = 1.0f;
     bool scene_macroblock_flushed = false;
@@ -488,7 +530,7 @@ struct VKContext : public renderer::Context {
 
     void start_recording(bool first_in_scene = false);
     void start_render_pass(bool create_descriptor_set = true);
-    void stop_render_pass();
+    void stop_render_pass(PassBreak cause = PassBreak::Other);
     void write_rendertarget_set();
     void resize_depth_mirror(vk::DeviceSize size);
     void refresh_depth_mirror();

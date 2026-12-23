@@ -40,6 +40,9 @@ using UniformBufferSizes = std::array<std::uint32_t, 15>;
 namespace renderer {
 
 struct ProgramBinding;
+namespace vulkan {
+struct VertexInputLayout;
+}
 
 // State types
 typedef std::map<Sha256Hash, const SceGxmProgram *> GXPPtrMap;
@@ -167,6 +170,18 @@ struct Context {
     GxmRecordState record;
 
     CommandList command_list;
+    // Guest timing covers an immediate scene or a deferred command list.
+    int64_t guest_scene_start_us = 0;
+    struct IndexScanStats {
+        uint32_t scans = 0;
+        uint32_t snapshots_off = 0;
+        uint64_t indices = 0;
+        uint64_t bytes = 0;
+        int64_t scan_ns = 0;
+        uint32_t skipped = 0;
+        uint64_t skipped_indices = 0;
+        uint64_t skipped_bytes = 0;
+    } index_scans;
     CommandAllocFunc alloc_func;
     CommandFreeFunc free_func;
     std::function<std::string()> describe_command_allocator;
@@ -217,6 +232,9 @@ struct ProgramBinding {
     std::shared_ptr<VertexProgram> vertex_program;
     std::vector<SceGxmVertexStream> streams;
     std::vector<SceGxmVertexAttribute> attributes;
+    // Shared by Vulkan draws and compiler threads. Built before publishing the binding.
+    std::shared_ptr<const vulkan::VertexInputLayout> vertex_input;
+    uint32_t direct_streams = 0;
     uint64_t key_hash = 0;
     bool is_maskupdate = false;
 

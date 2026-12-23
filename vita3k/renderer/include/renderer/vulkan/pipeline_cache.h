@@ -72,6 +72,18 @@ struct VertexStreamLayout {
     uint32_t copy_count = 0;
 };
 
+struct VertexInputLayout {
+    struct AttributeBinding {
+        uint32_t stream;
+        uint32_t offset;
+    };
+    std::vector<VertexStreamLayout> streams;
+    std::vector<vk::VertexInputBindingDescription> bindings;
+    std::vector<vk::VertexInputAttributeDescription> attributes;
+    // Only populated when an offset exceeds the device's attribute offset limit.
+    std::vector<AttributeBinding> attribute_bindings;
+};
+
 class PipelineCache {
     friend struct VKState;
 
@@ -115,7 +127,6 @@ private:
     // because of multithreading, we want the pointers to remain stable
     unordered_map_stable<Sha256Hash, vk::ShaderModule> shaders;
     unordered_map_stable<uint64_t, vk::Pipeline> pipelines;
-    std::unordered_set<uint64_t> raw_pipeline_keys_seen;
 
     // the driver can hand over a pipeline from its cache without compiling it (VK_EXT_pipeline_creation_cache_control)
     bool support_cache_only_creation = false;
@@ -194,7 +205,8 @@ private:
 
     // ready_only: return an empty stage instead of loading or translating a shader that has no module yet
     vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb = false, bool has_casts = false, bool ready_only = false);
-    vk::PipelineVertexInputStateCreateInfo get_vertex_input_state(const ProgramBinding &vertex_program);
+    bool needs_attribute_bindings(const ProgramBinding &vertex_program) const;
+    VertexStreamLayout vertex_stream_layout(const ProgramBinding &vertex_program, uint32_t stream_index) const;
 
     // queue containing request sent by the main thread to the compile threads
     PipelineCompileQueue pipeline_compile_queue;
@@ -245,10 +257,7 @@ public:
 
     vk::ShaderModule precompile_shader(const Sha256Hash &hash, bool search_first = true);
 
-    // true when an attribute offset is past maxVertexInputAttributeOffset
-    bool needs_attribute_bindings(const ProgramBinding &vertex_program) const;
-    // the binding stride and attribute offsets of a stream, repacked when an attribute address would not be a multiple of its component size
-    VertexStreamLayout vertex_stream_layout(const ProgramBinding &vertex_program, uint32_t stream_index) const;
+    std::shared_ptr<const VertexInputLayout> create_vertex_input(const ProgramBinding &vertex_program) const;
 
     void set_async_compilation(bool enable);
 };

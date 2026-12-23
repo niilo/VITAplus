@@ -20,6 +20,7 @@
 #include <gxm/types.h>
 #include <mem/ptr.h>
 #include <renderer/gxm_types.h>
+#include <renderer/vulkan/surface_index.h>
 #include <util/containers.h>
 #include <vkutil/objects.h>
 
@@ -45,12 +46,6 @@ using CallbackRequestFunction = std::function<void()>;
 struct TextureViewport {
     std::pair<float, float> ratio = { 1.0f, 1.0f };
     std::pair<float, float> offset = { 0.0f, 0.0f };
-};
-
-enum struct SurfaceTiling {
-    Linear,
-    Swizzled,
-    Tiled
 };
 
 extern std::atomic<uint32_t> f10_sync_count;
@@ -94,6 +89,7 @@ struct CastedTexture {
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
     uint64_t copy_recording = 0;
+    ReplayCopy replay_copy;
 };
 
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
@@ -284,6 +280,7 @@ private:
     static constexpr uint32_t max_surfaces_allowed = 20;
 
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
+    ColorSurfaceIndex<ColorSurfaceCacheInfo> color_texture_index;
 
     // cube textures sampled from face surfaces keyed by the cube's data address
     std::map<Address, CubeSurfaceTexture> cube_textures;
@@ -315,6 +312,7 @@ private:
         ColorSurfaceCacheInfo *info;
         std::function<void(vk::CommandBuffer)> record;
         uint32_t casted_index = UINT32_MAX;
+        std::optional<uint32_t> snapshot_offset = std::nullopt;
     };
     std::vector<PendingCast> pending_casts;
 
@@ -425,7 +423,7 @@ public:
     void perform_pending_casts(VKContext &context, uint16_t vert_texture_count, uint16_t frag_texture_count);
     void flush_all_pending_casts();
     void refresh_casts_drawn_over(uint64_t scene_timestamp, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool exact_coordinates);
-    void reset_current_target_casts();
+    void reset_current_target_casts(bool first_tile);
     void note_cpu_write(Address address);
 
     void mark_current_surface_blended() {

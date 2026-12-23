@@ -17,6 +17,7 @@
 
 #include <renderer/vulkan/types.h>
 
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
@@ -26,8 +27,12 @@
 #include <gxm/functions.h>
 #include <renderer/functions.h>
 
+#include <util/gpu_timing.h>
 #include <util/log.h>
 #include <util/overloaded.h>
+#include <util/perf_log.h>
+
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <cmath>
@@ -222,7 +227,6 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
 
     context.render_target = rt;
     context.scene_timestamp++;
-    context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     // set these values for the pipeline cache
@@ -388,6 +392,11 @@ void VKContext::start_recording(bool first_in_scene) {
         return;
     }
 
+    // A scene that the guest splits starts a new recording, so the perf-log
+    // draw count and start time belong to this recording, not to the scene.
+    scene_draw_calls = 0;
+    scene_start_us = perf_log::enabled() ? perf_log::now_us() : 0;
+
     if (render_target == nullptr) {
         LOG_ERROR("Recording started without a set command buffer");
         return;
@@ -438,6 +447,37 @@ void VKContext::start_recording(bool first_in_scene) {
     };
     render_cmd.begin(begin_info);
     prerender_cmd.begin(begin_info);
+
+    gpu_query_index = -1;
+    if (perf_log::enabled() && state.gpu_timestamp_bits != 0) {
+        auto &frame = state.frame();
+        if (!frame.gpu_query_pool) {
+            try {
+                frame.gpu_query_pool = state.device.createQueryPool(vk::QueryPoolCreateInfo{
+                    .queryType = vk::QueryType::eTimestamp,
+                    .queryCount = FrameObject::GPU_QUERY_CAPACITY });
+            } catch (const vk::SystemError &err) {
+                LOG_WARN("GPU timing disabled: {}", err.what());
+                state.gpu_timestamp_bits = 0;
+            }
+        }
+        if (frame.gpu_query_pool && frame.gpu_segments.size() < FrameObject::GPU_SEGMENT_CAPACITY) {
+            if (frame.gpu_segments.empty()) {
+                frame.gpu_frame_timestamp = frame_timestamp;
+                frame.gpu_query_stride = gpu_timing::queries_per_segment(frame_timestamp);
+            }
+            if (frame.gpu_query_stride == gpu_timing::phase_query_count)
+                gpu_phases.emplace();
+            gpu_query_index = static_cast<int32_t>(frame.gpu_segments.size() * frame.gpu_query_stride);
+            frame.gpu_segments.push_back({ scene_start_us });
+            // Use the render buffer: the prerender buffer can be reset while
+            // recording texture uploads. The interval includes upload waits.
+            render_cmd.resetQueryPool(frame.gpu_query_pool, gpu_query_index, frame.gpu_query_stride);
+            render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, frame.gpu_query_pool, gpu_query_index);
+        } else if (frame.gpu_query_pool) {
+            frame.gpu_segments_skipped++;
+        }
+    }
 
     is_recording = true;
 
@@ -560,6 +600,13 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     curr_clear_values[1].depthStencil = ds_clear;
     curr_clear_values[2].depthStencil = ds_clear;
     curr_renderpass_info.setClearValues(curr_clear_values);
+    // Keep the timestamps outside render passes. A recording may restart a
+    // pass several times, so only its first pass ends the setup interval.
+    if (gpu_phases) {
+        gpu_phases->begin_pass();
+        if (gpu_phases->passes == 1)
+            render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 1);
+    }
     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
 
     // set the renderpass info ready in case we need to switch between classic and framebuffer fetch usage
@@ -632,7 +679,7 @@ void VKContext::write_rendertarget_set() {
     }
 }
 
-void VKContext::stop_render_pass() {
+void VKContext::stop_render_pass(PassBreak cause) {
     if (!in_renderpass) {
         LOG_ERROR("Stopping render pass while not in render pass");
         return;
@@ -645,6 +692,8 @@ void VKContext::stop_render_pass() {
     }
 
     render_cmd.endRenderPass();
+    if (gpu_phases)
+        gpu_phases->pending = cause;
 
     in_renderpass = false;
 
@@ -754,6 +803,13 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     if (in_renderpass)
         stop_render_pass();
 
+    if (gpu_phases) {
+        const auto pool = state.frame().gpu_query_pool;
+        if (!gpu_phases->passes)
+            render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, gpu_query_index + 1);
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, gpu_query_index + 2);
+    }
+
     struct VisibilityRange {
         uint32_t offset;
         uint32_t size;
@@ -790,11 +846,33 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         current_visibility_buffer->queries_used.assign(current_visibility_buffer->size, false);
     }
 
+    if (gpu_phases)
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 3);
+
     // remember which part of the colour surface this scene's draws could have touched (for write-back bounds)
     state.surface_cache.note_scene_draw_rect(draw_rect_x0, draw_rect_y0, draw_rect_x1, draw_rect_y1);
     ColorSurfaceCacheInfo *surface_info = nullptr;
-    if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit)
+    if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit) {
+        const SlowOperation sync_time(scene_start_us != 0, "surface_sync");
         surface_info = state.surface_cache.perform_surface_sync();
+    }
+
+    if (gpu_query_index >= 0) {
+        auto &frame = state.frame();
+        auto &segment = frame.gpu_segments[gpu_query_index / frame.gpu_query_stride];
+        segment.draws = scene_draw_calls;
+        // set_context starts recording before it selects the new framebuffer.
+        segment.width = current_fb_width;
+        segment.height = current_fb_height;
+        if (gpu_phases) {
+            gpu_phases->visibility_ranges = static_cast<uint32_t>(occlusion_ranges.size());
+            gpu_phases->surface_sync = surface_info != nullptr;
+            segment.counts = *gpu_phases;
+            gpu_phases.reset();
+        }
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, frame.gpu_query_pool, gpu_query_index + frame.gpu_query_stride - 1);
+        gpu_query_index = -1;
+    }
 
     prerender_cmd.end();
     render_cmd.end();
@@ -816,10 +894,26 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     vk::SubmitInfo submit_info{};
     submit_info.setCommandBuffers(cmdbuffers_to_submit);
 
-    state.general_queue.submit(submit_info, fence);
+    {
+        const SlowOperation submit_time(scene_start_us != 0, "queue_submit");
+        state.general_queue.submit(submit_info, fence);
+    }
+    state.frame().gpu_segments_submitted = static_cast<uint32_t>(state.frame().gpu_segments.size());
     cmdbuffers_to_submit.clear();
     state.frame().rendered_fences.push_back(fence);
     state.submit_serial++; // seq-248
+
+    // One row per submit, not per GXM scene: a scene that the guest splits,
+    // through a mid-scene flush or a macroblock change, submits more than
+    // once. The draw count is the draws of this submit, because
+    // start_recording() resets it. The time is host time from the start of the
+    // recording to the submit, so it does not say how long the GPU was busy.
+    // The GPU time is in the "gpu_segments" channel.
+    if (perf_log::enabled()) {
+        const int64_t record_us = perf_log::now_us() - scene_start_us;
+        perf_log::write("scenes", "steady_us,draws,record_us",
+            fmt::format("{},{},{}", scene_start_us, scene_draw_calls, record_us));
+    }
 
     // the vertex ring data of this submission stays untouched until its fence has signalled
     if (fence && vertex_stream_ring_buffer.handle() && (vertex_ring_marks.empty() || vertex_ring_marks.back().end != vertex_stream_ring_buffer.position()))
@@ -904,6 +998,7 @@ void VKContext::vertex_ring_make_room(const uint32_t size) {
         if (ring.position_after(size) - unsubmitted_start <= ring.get_capacity()) {
             while (!vertex_ring_marks.empty() && ring.position_after(size) - vertex_ring_free > ring.get_capacity()) {
                 const VertexRingMark mark = vertex_ring_marks.front();
+                const SlowOperation wait_time(scene_start_us != 0, "vertex_wait");
                 if (state.device.waitForFences(mark.fence, VK_TRUE, 5'000'000'000ULL) != vk::Result::eSuccess) {
                     // better to risk overwriting a copy than to hang the renderer
                     LOG_ERROR("The fence of frame {} did not signal within 5 s, the scenes in flight are no longer protected in the vertex ring", mark.frame);
@@ -1110,7 +1205,7 @@ void VKContext::check_for_macroblock_change(bool is_draw, bool draw_reads_target
         if (in_renderpass) {
             if (state.features.use_texture_viewport) {
                 // no need to copy the texture after this renderpass
-                stop_render_pass();
+                stop_render_pass(PassBreak::Macroblock);
             } else {
                 SceGxmNotification empty_notification{};
                 stop_recording(empty_notification, empty_notification, false);
@@ -1186,7 +1281,7 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
     scene_macroblock_flushed = true;
 
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     const auto snapshot = [&](const vkutil::Image &source, vkutil::Image &copy) {
         const bool recreate = !copy.image || copy.width != source.width || copy.height != source.height || copy.format != source.format;
         if (recreate) {
@@ -1253,7 +1348,7 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
 void VKContext::macrotile_replay_pass(const uint32_t pass) {
     MacrotileReplay &r = macrotile_replay;
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     r.pass_index = pass;
     r.pass_x = static_cast<uint16_t>(pass / r.grid_y);
     r.pass_y = static_cast<uint16_t>(pass % r.grid_y);
@@ -1279,7 +1374,7 @@ void VKContext::macrotile_replay_pass(const uint32_t pass) {
     last_macroblock_x = r.pass_x;
     last_macroblock_y = r.pass_y;
     ignore_macroblock = false;
-    state.surface_cache.reset_current_target_casts();
+    state.surface_cache.reset_current_target_casts(pass == 0);
 
     sync_clipping(*this);
     render_cmd.setViewport(0, viewport);
@@ -1293,7 +1388,7 @@ void VKContext::macrotile_replay_pass(const uint32_t pass) {
 
 void VKContext::macrotile_replay_pass_end() {
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     state.surface_cache.flush_all_pending_casts();
 }
 
@@ -1342,6 +1437,9 @@ vk::ImageView VKContext::macrotile_pre_scene_view(const vk::Format format, const
 }
 
 void new_frame(VKContext &context) {
+    const bool measure = perf_log::enabled();
+    const auto boundary_us = measure ? perf_log::now_us() : 0;
+    int64_t fence_wait_us = 0;
     if (context.state.features.enable_memory_mapping) {
         FrameDoneRequest request = { context.frame_timestamp, &context };
         context.state.request_queue.push(request);
@@ -1358,6 +1456,7 @@ void new_frame(VKContext &context) {
     // wait on all fences still present to make sure
     if (!frame.rendered_fences.empty()) {
         // wait for the fences, then reset them
+        const auto wait_start = measure ? perf_log::now_us() : 0;
 
         if (context.state.features.enable_memory_mapping) {
             // this will underflow for the first MAX_FRAMES_RENDERING frames
@@ -1378,6 +1477,9 @@ void new_frame(VKContext &context) {
             }
         }
 
+        if (measure)
+            fence_wait_us = perf_log::now_us() - wait_start;
+
         // the frame waited for above is done with its part of the vertex ring and its fences are about to be reset
         while (!context.vertex_ring_marks.empty() && context.vertex_ring_marks.front().frame + MAX_FRAMES_RENDERING <= context.frame_timestamp) {
             context.vertex_ring_free = context.vertex_ring_marks.front().end;
@@ -1388,6 +1490,71 @@ void new_frame(VKContext &context) {
         device.resetFences(frame.rendered_fences);
         frame.rendered_fences.clear();
     }
+
+    // The fence waits above completed this frame object's submissions. Read
+    // only the timestamps that are available, without another wait.
+    if (!frame.gpu_segments.empty()) {
+        using gpu_timing::Timestamp;
+        uint32_t measured = 0;
+        uint64_t first = 0, last = 0;
+        const uint32_t bits = context.state.gpu_timestamp_bits;
+        const double period = context.state.physical_device_properties.limits.timestampPeriod;
+        // A reset recorded in an unsubmitted buffer has not cleared the old
+        // availability bit, so only submitted segments are read.
+        const uint32_t stride = frame.gpu_query_stride;
+        std::vector<Timestamp> results(frame.gpu_segments_submitted * stride);
+        const auto result = results.empty() ? vk::Result::eNotReady
+                                            : device.getQueryPoolResults(frame.gpu_query_pool, 0, static_cast<uint32_t>(results.size()),
+                                                  results.size() * sizeof(Timestamp), results.data(), sizeof(Timestamp),
+                                                  vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+        for (uint32_t i = 0; i < frame.gpu_segments_submitted; i++) {
+            const auto *timestamps = results.data() + i * stride;
+            if ((result != vk::Result::eSuccess && result != vk::Result::eNotReady)
+                || !timestamps[0].available || !timestamps[stride - 1].available)
+                continue;
+            const auto duration = gpu_timing::elapsed_us(timestamps[0].ticks, timestamps[stride - 1].ticks, bits, period);
+            if (!duration)
+                continue;
+            if (measured == 0)
+                first = timestamps[0].ticks;
+            last = timestamps[stride - 1].ticks;
+            measured++;
+            const auto &segment = frame.gpu_segments[i];
+            perf_log::write("gpu_segments", "steady_us,frame,draws,width,height,gpu_us",
+                fmt::format("{},{},{},{},{},{:.3f}", segment.start_us, frame.gpu_frame_timestamp, segment.draws,
+                    segment.width, segment.height, *duration));
+            if (stride == gpu_timing::phase_query_count) {
+                const auto phases = gpu_timing::phase_times_us(timestamps, bits, period);
+                if (!phases)
+                    continue;
+                const auto &counts = segment.counts;
+                perf_log::write("gpu_phases", "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
+                    fmt::format("{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f}", segment.start_us, frame.gpu_frame_timestamp,
+                        counts.passes, counts.pipeline_changes, counts.feedback_barriers, counts.visibility_ranges, counts.surface_sync ? 1 : 0,
+                        (*phases)[0], (*phases)[1], (*phases)[2], (*phases)[3]));
+                perf_log::write("render_passes", "steady_us,frame,width,height,passes,feedback_barriers,ordered_fetches,target_copies,other_copies,macroblocks,replays,interlocks,other_restarts,repack_draws",
+                    fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{}", segment.start_us, frame.gpu_frame_timestamp,
+                        segment.width, segment.height, counts.passes, counts.feedback_barriers, counts.ordered_fetches,
+                        counts.count(PassBreak::TargetCopy), counts.count(PassBreak::OtherCopy), counts.count(PassBreak::Macroblock),
+                        counts.count(PassBreak::Replay), counts.count(PassBreak::Interlock), counts.count(PassBreak::Other), counts.repack_draws));
+                if (counts.replay_live_copies || counts.replay_snapshot_copies || counts.replay_reuses)
+                    perf_log::write("replay_copies", "steady_us,frame,width,height,live,snapshot,reused",
+                        fmt::format("{},{},{},{},{},{},{}", segment.start_us, frame.gpu_frame_timestamp, segment.width, segment.height,
+                            counts.replay_live_copies, counts.replay_snapshot_copies, counts.replay_reuses));
+            }
+        }
+        const bool complete = measured == frame.gpu_segments.size() && frame.gpu_segments_skipped == 0;
+        const auto span = gpu_timing::elapsed_us(first, last, bits, period);
+        // The span includes the gaps between recordings, so it is elapsed
+        // time, not GPU busy time.
+        perf_log::write("gpu_frames", "steady_us,frame,segments,measured,skipped,gpu_span_us",
+            fmt::format("{},{},{},{},{},{}", frame.gpu_segments.front().start_us, frame.gpu_frame_timestamp,
+                frame.gpu_segments.size(), measured, frame.gpu_segments_skipped,
+                complete && span ? fmt::format("{:.3f}", *span) : ""));
+    }
+    frame.gpu_segments.clear();
+    frame.gpu_segments_submitted = 0;
+    frame.gpu_segments_skipped = 0;
 
     device.resetCommandPool(frame.prerender_pool);
     device.resetCommandPool(frame.render_pool);
@@ -1406,7 +1573,22 @@ void new_frame(VKContext &context) {
     context.last_frag_texture_count = ~0;
 
     frame.frame_timestamp = context.frame_timestamp;
-    context.state.texture_cache.current_frame++;
+    auto &cache = context.state.texture_cache;
+    if (measure && cache.measure_frame) {
+        const auto &stats = cache.frame_stats;
+        // Cache activity belongs to the completed frame. The wait recycles an older frame's resources.
+        perf_log::write("renderer_frames", "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
+            fmt::format("{},{},{},{},{},{},{},{},{},{}", boundary_us, context.frame_timestamp - 1, stats.lookups, stats.misses,
+                stats.evictions, stats.uploads, stats.source_bytes, stats.upload_us, fence_wait_us, perf_log::now_us() - boundary_us));
+        const auto &uploads = cache.upload_stats;
+        perf_log::write("texture_uploads", "steady_us,frame,tail_reuses,allocations,waits,flushes,wait_us,allocation_us,image_us,layout_us",
+            fmt::format("{},{},{},{},{},{},{},{},{},{}", boundary_us, context.frame_timestamp - 1, uploads.tail_reuses,
+                uploads.allocations, uploads.waits, uploads.flushes, uploads.wait_us, uploads.allocation_us, uploads.image_us, stats.layout_us));
+    }
+    cache.upload_stats = {};
+    cache.frame_stats = {};
+    cache.measure_frame = measure;
+    cache.current_frame++;
 }
 
 void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {

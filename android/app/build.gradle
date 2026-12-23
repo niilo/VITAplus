@@ -119,6 +119,9 @@ android {
 			externalNativeBuild {
 				cmake {
 					arguments "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+					if (providers.gradleProperty("vitaTestFifo").orNull == "true") {
+						arguments "-DVITA3K_TEST_FIFO=ON"
+					}
 				}
 			}
 			minifyEnabled = false

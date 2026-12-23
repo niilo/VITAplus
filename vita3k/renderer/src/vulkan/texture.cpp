@@ -20,9 +20,11 @@
 #include <bit>
 #include <chrono>
 #include <cpu/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 
 #include <renderer/vulkan/gxm_to_vulkan.h>
+#include <renderer/vulkan/texture_staging.h>
 
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -32,6 +34,7 @@
 #include <renderer/functions.h>
 #include <util/align.h>
 #include <util/mem_snapshot.h>
+#include <util/perf_log.h>
 #include <vkutil/vkutil.h>
 
 namespace renderer::vulkan {
@@ -105,6 +108,7 @@ void VKTextureCache::release_image(TextureCacheEntry &entry) {
 }
 
 void VKTextureCache::create_image(const vk::ImageCreateInfo &image_info) {
+    const int64_t start = measure_frame ? perf_log::now_us() : 0;
     // a game can bind far more distinct textures than fit in memory (a P8 sheet is cached once for each palette, as RGBA8)
     // so make room by evicting the least recently used images
     if (cached_bytes + current_texture->memory_needed > memory_budget) {
@@ -129,6 +133,8 @@ void VKTextureCache::create_image(const vk::ImageCreateInfo &image_info) {
     }
     current_texture->image_bytes = allocation_info.size;
     cached_bytes += allocation_info.size;
+    if (measure_frame)
+        upload_stats.image_us += perf_log::now_us() - start;
 }
 
 void VKTextureCache::evict_entry(TextureCacheInfo &info, TextureCacheEntry &entry) {
@@ -226,13 +232,16 @@ void VKTextureCache::cleanup() {
 
     for (auto &staging : staging_buffers) {
         staging.buffer.destroy();
+        staging.buffer.size = 0;
         staging.waiting_fence = nullptr;
-        staging.scene_timestamp = ~0;
+        staging.submit_serial = 0;
         staging.frame_timestamp = ~0;
     }
 
     staging_idx = 0;
-    last_waited_scene = 0;
+    upload_idx = 0;
+    last_waited_serial = 0;
+    upload_stats = {};
     current_texture = nullptr;
     gxm_texture = nullptr;
     cmd_buffer = nullptr;
@@ -240,11 +249,9 @@ void VKTextureCache::cleanup() {
 }
 
 void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config) {
-    // why are we doing this here?
-    // well textures are synced right before the draw
-    // in particular, we know that the scissor is the correct one for the upcoming draw
-    // and the texture copy needs to be in the correct prerender command for it to render fine
-    // so start a new recording right now if the macroblock has changed
+    const SlowOperation texture_time(context.scene_start_us != 0, "texture");
+    // The scissor now matches the upcoming draw. Select the macroblock
+    // before recording its texture copies.
     context.check_for_macroblock_change(false);
 
     bool is_vertex = index >= SCE_GXM_MAX_TEXTURE_UNITS;
@@ -347,29 +354,34 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     assert(!is_texture_transfer_ready);
     VKContext *context = reinterpret_cast<VKContext *>(state.context);
 
-    TextureStagingBuffer *staging_buffer = &staging_buffers[staging_idx];
-    // some textures must be 16-bytes aligned, and staging_buffer->buffer.size is 16-bytes aligned
-    staging_buffer->used_so_far = align(staging_buffer->used_so_far, 16);
-    // we can keep using the same buffer as before if we are in the same scene and there is enough memory left
-    bool use_previous_buffer = (current_scene_timestamp == staging_buffer->scene_timestamp) && (staging_buffer->buffer.size - staging_buffer->used_so_far) >= current_texture->memory_needed;
-
-    if (!use_previous_buffer) {
+    // A scene can span multiple submissions with different fences. Only
+    // writes from this submission can share a slot without a fence wait.
+    const uint64_t serial = state.submit_serial + 1;
+    const vk::Fence current_fence = context->next_fence;
+    const uint32_t needed = current_texture->memory_needed;
+    const auto tail = find_staging_tail(staging_buffers, staging_idx, serial, current_fence, needed);
+    if (tail) {
+        upload_idx = static_cast<uint32_t>(tail->index);
+        staging_buffers[upload_idx].used_so_far = tail->offset;
+        if (measure_frame && upload_idx != staging_idx)
+            ++upload_stats.tail_reuses;
+    } else {
         staging_idx = (staging_idx + 1) % NB_TEXTURE_STAGING_BUFFERS;
-        staging_buffer = &staging_buffers[staging_idx];
+        upload_idx = staging_idx;
     }
 
-    // if we are not using the previous buffer, we wait if the buffer was used at least once,
-    // less than MAX_FRAMES_RENDERING frames ago and we have not yet waited for its fence
-    const bool need_wait = !use_previous_buffer
-        && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, context->frame_timestamp)
-        && staging_buffer->scene_timestamp > last_waited_scene;
-    const vk::Fence current_fence = context->next_fence;
-
+    auto &staging = staging_buffers[upload_idx];
+    const bool need_wait = !tail
+        && is_frame_timestamp_in_flight(staging.frame_timestamp, context->frame_timestamp)
+        && staging.submit_serial > last_waited_serial
+        && staging.submit_serial > state.completed_serial.load(std::memory_order_acquire);
     if (need_wait) {
-        if (staging_buffer->scene_timestamp == current_scene_timestamp) {
-            assert(current_fence == staging_buffer->waiting_fence);
-            // special case, all the staging buffer are occupied by the current scene
-            // submit the command buffer and wait for it
+        const int64_t wait_start = measure_frame ? perf_log::now_us() : 0;
+        if (staging.submit_serial == serial) {
+            assert(current_fence == staging.waiting_fence);
+            if (measure_frame)
+                ++upload_stats.flushes;
+            // All slots belong to this submission. Flush the pending copies before recycling them.
             context->prerender_cmd.end();
             context->cmdbuffers_to_submit.push_back(context->prerender_cmd);
 
@@ -395,35 +407,48 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
             // then set all buffers as unused
             for (auto &buffer : staging_buffers) {
                 buffer.frame_timestamp = ~0;
-                buffer.scene_timestamp = ~0;
+                buffer.submit_serial = 0;
             }
         } else {
             // wait for the fence, but don't reset it
-            auto result = state.device.waitForFences(staging_buffer->waiting_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+            auto result = state.device.waitForFences(staging.waiting_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
             if (result != vk::Result::eSuccess) {
                 LOG_ERROR("Could not wait for fences.");
                 assert(false);
                 return;
             }
-            last_waited_scene = staging_buffer->scene_timestamp;
+            last_waited_serial = staging.submit_serial;
+        }
+        if (measure_frame) {
+            ++upload_stats.waits;
+            upload_stats.wait_us += perf_log::now_us() - wait_start;
         }
     }
 
-    // then we can use the buffer
     cmd_buffer = context->prerender_cmd;
-    if (!use_previous_buffer) {
-        staging_buffer->scene_timestamp = current_scene_timestamp;
-        staging_buffer->frame_timestamp = context->frame_timestamp;
-        staging_buffer->waiting_fence = current_fence;
-        staging_buffer->used_so_far = 0;
+    if (!tail) {
+        staging.submit_serial = serial;
+        staging.frame_timestamp = context->frame_timestamp;
+        staging.waiting_fence = current_fence;
+        staging.used_so_far = 0;
 
-        if (staging_buffer->buffer.size < current_texture->memory_needed) {
-            // we need to create a bigger buffer
-            // destroy the previous one if there is, no need to defer destroy it as we know it is no longer being used
-            staging_buffer->buffer.destroy();
-
-            staging_buffer->buffer.size = current_texture->memory_needed;
-            staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+        if (staging.buffer.size < needed) {
+            const int64_t start = measure_frame ? perf_log::now_us() : 0;
+            staging.buffer.destroy();
+            staging.buffer.size = staging_capacity(needed);
+            try {
+                staging.buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+            } catch (const vk::SystemError &) {
+                if (staging.buffer.size == needed)
+                    throw;
+                // A device under memory pressure may only have room for the exact transfer.
+                staging.buffer.size = needed;
+                staging.buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+            }
+            if (measure_frame) {
+                ++upload_stats.allocations;
+                upload_stats.allocation_us += perf_log::now_us() - start;
+            }
         }
     }
 
@@ -701,7 +726,7 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
         prepare_staging_buffer();
 
     vkutil::Image &image = current_texture->texture;
-    TextureStagingBuffer &staging_buffer = staging_buffers[staging_idx];
+    TextureStagingBuffer &staging_buffer = staging_buffers[upload_idx];
 
     if (face > 0)
         face--;

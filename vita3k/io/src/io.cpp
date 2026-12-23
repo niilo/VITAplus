@@ -635,10 +635,10 @@ int read_file_into_guest(MemState &mem, Address dst, IOState &io, SceUID fd, Sce
 
     const std::shared_lock<std::shared_mutex> transition_lock(mem.external_transition_mutex);
 
-    uint8_t *const base = mem.page_table[dst / KiB(4)];
+    uint8_t *const base = mem.page_base(dst);
     bool contiguous = true;
     for (Address page = align_down(dst, KiB(4)) + KiB(4); page < dst + size; page += KiB(4)) {
-        if (mem.page_table[page / KiB(4)] != base) {
+        if (mem.page_base(page) != base) {
             contiguous = false;
             break;
         }

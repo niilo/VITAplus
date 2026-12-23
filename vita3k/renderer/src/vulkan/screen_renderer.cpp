@@ -19,7 +19,10 @@
 
 #include "renderer/vulkan/state.h"
 #include "util/log.h"
+#include "util/perf_log.h"
 #include "vkutil/vkutil.h"
+
+#include <fmt/format.h>
 
 #include <cstdint>
 #include <exception>
@@ -205,9 +208,12 @@ bool ScreenRenderer::setup() {
         state.deep_stencil_use = vk::Format::eD16Unorm;
     }
 
-    // preferred order : mailbox > fifo_relaxed > fifo > whatever
-    // the only drawback for mailbox is that it draws more power, so maybe on a portable device use something else
-    // this one should always be available
+#ifdef VITA3K_TEST_FIFO
+    // FIFO is required on all Vulkan surfaces. Keep the image count and transform unchanged.
+    present_mode = vk::PresentModeKHR::eFifo;
+    LOG_INFO("Android FIFO presentation test enabled");
+#else
+    // Prefer Mailbox, then FIFO Relaxed, then FIFO.
     present_mode = vk::PresentModeKHR::eImmediate;
     const auto present_modes = state.physical_device.getSurfacePresentModesKHR(surface);
     for (const auto &mode : present_modes) {
@@ -226,6 +232,7 @@ bool ScreenRenderer::setup() {
             present_mode = mode;
         }
     }
+#endif
     LOG_INFO("Present mode: {}", vk::to_string(present_mode));
 
     create_render_pass();
@@ -247,6 +254,7 @@ bool ScreenRenderer::setup() {
 }
 
 void ScreenRenderer::create_swapchain() {
+    display_rate = {};
     surface_capabilities = state.physical_device.getSurfaceCapabilitiesKHR(surface);
 
     if (surface_capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
@@ -478,9 +486,13 @@ bool ScreenRenderer::acquire_swapchain_image() {
         return false;
     }
 
+    const bool measure = perf_log::enabled();
+    const int64_t acquire_start = measure ? perf_log::now_us() : 0;
     if (swapchain)
         acquire_result = state.device.acquireNextImageKHR(swapchain,
             next_image_timeout, image_acquired_semaphores[current_frame], vk::Fence(), &swapchain_image_idx);
+    const int64_t acquired = measure ? perf_log::now_us() : 0;
+    acquire_us = acquired - acquire_start;
 
     const bool has_acquired_image = acquire_result == vk::Result::eSuccess || acquire_result == vk::Result::eSuboptimalKHR;
     if (!has_acquired_image) {
@@ -503,13 +515,9 @@ bool ScreenRenderer::acquire_swapchain_image() {
         return false;
     }
 
-    if (acquire_result == vk::Result::eSuboptimalKHR && note_size_mismatch(!surface_matches_window_size())) {
-        need_rebuild = true;
-        rebuild_reason = "suboptimal + persistent size mismatch";
-    }
-
     // wait for the previous frame using this image to finish
     auto result = state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, next_image_timeout);
+    image_wait_us = measure ? perf_log::now_us() - acquired : 0;
     if (result != vk::Result::eSuccess) {
         LOG_ERROR("Could not wait for fences.");
         return false;
@@ -589,6 +597,31 @@ void ScreenRenderer::render(vk::ImageView image_view, vk::ImageLayout layout, co
 #endif
 }
 
+void ScreenRenderer::poll_display_times(bool log) {
+    // Android reports past displays asynchronously on CLOCK_MONOTONIC.
+    // A fixed buffer avoids a count query and an allocation each time.
+    std::array<VkPastPresentationTimingGOOGLE, 16> timings;
+    uint32_t count = static_cast<uint32_t>(timings.size());
+    const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE(state.device, swapchain, &count, timings.data());
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+        LOG_WARN_ONCE("Display timing query failed with Vulkan result {}", static_cast<int>(result));
+        return;
+    }
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &timing = timings[i];
+        if (!timing.actualPresentTime || !timing.presentID)
+            continue;
+        ++valid;
+        display_rate.record(timing.actualPresentTime);
+        if (log)
+            perf_log::write("display", "steady_us,present_id", fmt::format("{},{}", timing.actualPresentTime / 1000, timing.presentID));
+    }
+    if (log)
+        perf_log::write("display_queries", "steady_us,present_id,returned,valid,incomplete",
+            fmt::format("{},{},{},{},{}", perf_log::now_us(), present_id, count, valid, result == VK_INCOMPLETE ? 1 : 0));
+}
+
 void ScreenRenderer::swap_window() {
     if (!current_cmd_buffer) {
         swapchain_image_idx = ~0;
@@ -606,7 +639,10 @@ void ScreenRenderer::swap_window() {
     submit_info.setWaitDstStageMask(dst_masks);
     submit_info.setSignalSemaphores(image_ready_semaphores[swapchain_image_idx]);
     submit_info.setCommandBuffers(current_cmd_buffer);
+    const bool measure = perf_log::enabled();
+    const int64_t submit_start = measure ? perf_log::now_us() : 0;
     state.general_queue.submit(submit_info, fences[swapchain_image_idx]);
+    const int64_t submitted = measure ? perf_log::now_us() : 0;
 
     // then present the surface
     vk::PresentInfoKHR present_info{
@@ -617,17 +653,28 @@ void ScreenRenderer::swap_window() {
         .pImageIndices = &swapchain_image_idx,
     };
 
+    const bool query_display = (measure || state.perf_overlay.enabled) && supports_display_timing && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE;
+    // A zero desired time leaves presentation scheduling to the driver.
+    const vk::PresentTimeGOOGLE time{ .presentID = (measure || query_display) ? ++present_id : 0, .desiredPresentTime = 0 };
+    const vk::PresentTimesInfoGOOGLE times{ .swapchainCount = 1, .pTimes = &time };
+    if (query_display)
+        present_info.pNext = &times;
+    const int64_t present_start = measure ? perf_log::now_us() : 0;
     auto result = state.general_queue.presentKHR(&present_info);
-    if (result == vk::Result::eSuboptimalKHR) {
-        if (note_size_mismatch(!surface_matches_window_size())) {
-            need_rebuild = true;
-            rebuild_reason = "present: suboptimal + persistent size mismatch";
-        }
-    } else if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
+    if (measure) {
+        const int64_t now = perf_log::now_us();
+        perf_log::write("presents", "steady_us,result", fmt::format("{},{}", now, static_cast<int>(result)));
+        perf_log::write("present_calls", "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
+            fmt::format("{},{},{},{},{},{},{},{},{}", now, present_id, acquire_us, image_wait_us, submitted - submit_start, now - present_start,
+                static_cast<uint32_t>(surface_capabilities.currentTransform), static_cast<uint32_t>(vk::SurfaceTransformFlagBitsKHR::eIdentity), static_cast<int>(present_mode)));
+    }
+    if (query_display && present_id % 4 == 0 && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR))
+        poll_display_times(measure);
+    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
         need_rebuild = true;
         rebuild_reason = result == vk::Result::eErrorOutOfDateKHR ? "present: out of date" : "present: surface lost";
         need_surface_recreate = result == vk::Result::eErrorSurfaceLostKHR;
-    } else if (result != vk::Result::eSuccess) {
+    } else if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
         LOG_ERROR("Could not present KHR.");
         swapchain_image_idx = ~0;
         current_cmd_buffer = nullptr;
@@ -767,7 +814,8 @@ bool ScreenRenderer::ensure_swapchain() {
         if (surface_changed) {
             rebuild_reason = "surface resized";
         } else {
-            // A one-frame disagreement between what Vulkan reports as the surface extent and what the window reports as its client size is not a resize
+            // Count a size mismatch once per frame. Android can return suboptimal
+            // at both acquire and present on every frame of a rotated surface.
             if (!note_size_mismatch(!surface_matches_window_size()))
                 return true;
             rebuild_reason = "persistent window size mismatch";
@@ -869,7 +917,9 @@ bool ScreenRenderer::android_surface_changed() {
     surface_check_countdown = 15;
 
     try {
-        return state.physical_device.getSurfaceCapabilitiesKHR(surface).currentExtent != swapchain_surface_extent;
+        const auto current = state.physical_device.getSurfaceCapabilitiesKHR(surface);
+        surface_capabilities.currentTransform = current.currentTransform;
+        return current.currentExtent != swapchain_surface_extent;
     } catch (const vk::SystemError &) {
         return false;
     }

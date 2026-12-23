@@ -24,6 +24,7 @@
 
 #include <gxm/functions.h>
 #include <renderer/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <shader/spirv_recompiler.h>
 
@@ -306,16 +307,9 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
 static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index) {
     GxmRecordState &state = context.record;
     const ProgramBinding &vertex_program = *state.vertex_program_binding;
-    VertexProgram *vkvert = vertex_program.vertex_program.get();
-
-    int max_stream_idx = -1;
-
-    for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
-        if (!vkvert->attribute_infos.contains(attribute.regIndex))
-            continue;
-        max_stream_idx = std::max<int>(max_stream_idx, attribute.streamIndex);
-    }
-    max_stream_idx++;
+    const auto &input = *vertex_program.vertex_input;
+    const auto &layouts = input.streams;
+    const int max_stream_idx = static_cast<int>(layouts.size());
 
     if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
         for (int i = 0; i < max_stream_idx; i++)
@@ -342,10 +336,7 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
     if (max_stream_idx == 0)
         return;
 
-    std::array<VertexStreamLayout, SCE_GXM_MAX_VERTEX_STREAMS> layouts;
-    for (int i = 0; i < max_stream_idx; i++)
-        layouts[i] = context.state.pipeline_cache.vertex_stream_layout(vertex_program, i);
-
+    bool repacked_draw = false;
     for (int i = 0; i < max_stream_idx; i++) {
         if (state.vertex_streams[i].data) {
             const bool mapped = context.state.features.enable_memory_mapping;
@@ -376,6 +367,7 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
                     context.vertex_stream_ring_buffer.create();
                 const uint8_t *stream = snapshot ? snapshot : state.vertex_streams[i].data.get(mem);
                 if (restride) {
+                    repacked_draw = true;
                     const uint32_t repacked = repacked_size(stream_size, vertex_program.streams[i].stride, layouts[i]);
                     context.vertex_ring_make_room(repacked);
                     context.vertex_stream_ring_buffer.allocate(repacked);
@@ -394,22 +386,22 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         }
     }
 
-    if (!context.state.pipeline_cache.needs_attribute_bindings(vertex_program)) {
+    if (context.gpu_phases && repacked_draw)
+        ++context.gpu_phases->repack_draws;
+
+    if (input.attribute_bindings.empty()) {
         context.render_cmd.bindVertexBuffers(0, max_stream_idx, context.vertex_stream_buffers, context.vertex_stream_offsets);
         return;
     }
 
-    // one binding per attribute, in get_vertex_input_state's order, carrying the attribute offset
+    // Large offsets are folded into the buffer bindings in pipeline order.
     static thread_local std::vector<vk::Buffer> buffers;
     static thread_local std::vector<vk::DeviceSize> offsets;
     buffers.clear();
     offsets.clear();
-    for (size_t a = 0; a < vertex_program.attributes.size(); a++) {
-        const SceGxmVertexAttribute &attribute = vertex_program.attributes[a];
-        if (!vkvert->attribute_infos.contains(attribute.regIndex))
-            continue;
-        buffers.push_back(context.vertex_stream_buffers[attribute.streamIndex]);
-        offsets.push_back(context.vertex_stream_offsets[attribute.streamIndex] + (a < VertexStreamLayout::MAX_ATTRIBUTES ? layouts[attribute.streamIndex].offsets[a] : attribute.offset));
+    for (const auto &binding : input.attribute_bindings) {
+        buffers.push_back(context.vertex_stream_buffers[binding.stream]);
+        offsets.push_back(context.vertex_stream_offsets[binding.stream] + binding.offset);
     }
     context.render_cmd.bindVertexBuffers(0, buffers, offsets);
 }
@@ -429,6 +421,7 @@ static void draw_bounds(const VKContext &context, int32_t &x0, int32_t &y0, int3
 
 void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
     Ptr<void> indices, size_t count, uint32_t instance_count, uint64_t index_snapshot, MemState &mem, const Config &config) {
+    const SlowOperation draw_time(context.scene_start_us != 0, "draw");
     // the mask bit is not emulated here, so a mask-update program would just paint writing_mask over the whole target (gl/draw.cpp skips these too)
     if (!context.state.features.use_mask_bit && context.record.fragment_program_binding->is_maskupdate)
         return;
@@ -539,8 +532,14 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         if (vk_frag_program.blending.blendEnable)
             context.state.surface_cache.mark_current_surface_blended();
     }
-    if (context.state.features.direct_fragcolor && fragment_program_gxp.is_frag_color_used()) {
-        // the fragment shader is using programmable blending with a subpass input
+    // The subpass and color blend state both enable rasterization order when
+    // supported. That orders color writes before local input attachment reads.
+    const auto feedback = feedback_sync(context.state.features.direct_fragcolor, fragment_program_gxp.is_frag_color_used(),
+        context.state.support_rasterized_order_access);
+    if (feedback == FeedbackSync::Ordered) {
+        if (context.gpu_phases)
+            ++context.gpu_phases->ordered_fetches;
+    } else if (feedback == FeedbackSync::Barrier) {
         vk::ImageMemoryBarrier barrier{
             .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
             .dstAccessMask = vk::AccessFlagBits::eInputAttachmentRead,
@@ -557,6 +556,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             barriers[1].image = context.current_color_raw_image->image;
         context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
             vk::DependencyFlagBits::eByRegion, {}, {}, vk::ArrayProxy<const vk::ImageMemoryBarrier>(barrier_count, barriers.data()));
+        if (context.gpu_phases)
+            ++context.gpu_phases->feedback_barriers;
     } else if (context.state.features.support_shader_interlock
         && (fragment_program_gxp.is_frag_color_used() != context.last_draw_was_framebuffer_fetch || depth_mirror_refresh)) {
         // restart the render pass to act as a barrier
@@ -573,6 +574,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         }
 
         context.render_cmd.beginRenderPass(context.curr_renderpass_info, vk::SubpassContents::eInline);
+        if (context.gpu_phases) {
+            context.gpu_phases->pending = PassBreak::Interlock;
+            context.gpu_phases->begin_pass();
+        }
         context.last_draw_was_framebuffer_fetch = fragment_program_gxp.is_frag_color_used();
     }
 
@@ -785,9 +790,12 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
             vk::DependencyFlagBits::eByRegion, {}, {}, {});
     }
+    if (context.gpu_phases && context.scene_draw_calls && context.current_pipeline != context.last_draw_pipeline)
+        ++context.gpu_phases->pipeline_changes;
     context.last_draw_pipeline = context.current_pipeline;
 
     context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+    context.scene_draw_calls++;
 
     if (vertex_stores && context.vertex_store_pipeline) {
         const vk::Rect2D area = context.curr_renderpass_info.renderArea;
