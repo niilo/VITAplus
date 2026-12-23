@@ -788,6 +788,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     context.last_draw_pipeline = context.current_pipeline;
 
     context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+    context.scene_draw_calls++;
 
     if (vertex_stores && context.vertex_store_pipeline) {
         const vk::Rect2D area = context.curr_renderpass_info.renderArea;

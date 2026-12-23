@@ -111,6 +111,7 @@ struct EmulatorConfigFields {
     jfieldID checkForUpdatesMode = nullptr;
     jfieldID archiveLog = nullptr;
     jfieldID logCompatWarn = nullptr;
+    jfieldID perfLog = nullptr;
     jfieldID logLevel = nullptr;
     jfieldID performanceOverlay = nullptr;
     jfieldID performanceOverlayDetail = nullptr;
@@ -199,6 +200,7 @@ EmulatorConfigFields resolve_config_fields(JNIEnv *env) {
     fields.checkForUpdatesMode = env->GetFieldID(fields.cls, "checkForUpdatesMode", "I");
     fields.archiveLog = env->GetFieldID(fields.cls, "archiveLog", "Z");
     fields.logCompatWarn = env->GetFieldID(fields.cls, "logCompatWarn", "Z");
+    fields.perfLog = env->GetFieldID(fields.cls, "perfLog", "Z");
     fields.logLevel = env->GetFieldID(fields.cls, "logLevel", "I");
     fields.performanceOverlay = env->GetFieldID(fields.cls, "performanceOverlay", "Z");
     fields.performanceOverlayDetail = env->GetFieldID(fields.cls, "performanceOverlayDetail", "I");
@@ -415,6 +417,7 @@ void fill_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     env->SetIntField(obj, fields.checkForUpdatesMode, static_cast<jint>(config.check_for_updates_mode));
     env->SetBooleanField(obj, fields.archiveLog, config.archive_log);
     env->SetBooleanField(obj, fields.logCompatWarn, config.log_compat_warn);
+    env->SetBooleanField(obj, fields.perfLog, config.perf_log);
     env->SetIntField(obj, fields.logLevel, static_cast<jint>(config.log_level));
     env->SetBooleanField(obj, fields.performanceOverlay, config.performance_overlay);
     env->SetIntField(obj, fields.performanceOverlayDetail, static_cast<jint>(config.performance_overlay_detail));
@@ -568,6 +571,7 @@ void read_config_object(JNIEnv *env, jobject obj, const EmulatorConfigFields &fi
     config.check_for_updates = config.check_for_updates_mode != static_cast<int>(UPDATE_STARTUP_OFF);
     config.archive_log = env->GetBooleanField(obj, fields.archiveLog) != JNI_FALSE;
     config.log_compat_warn = env->GetBooleanField(obj, fields.logCompatWarn) != JNI_FALSE;
+    config.perf_log = env->GetBooleanField(obj, fields.perfLog) != JNI_FALSE;
     config.log_level = static_cast<int>(env->GetIntField(obj, fields.logLevel));
     config.performance_overlay = env->GetBooleanField(obj, fields.performanceOverlay) != JNI_FALSE;
     config.performance_overlay_detail = static_cast<int>(env->GetIntField(obj, fields.performanceOverlayDetail));
