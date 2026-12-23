@@ -196,3 +196,32 @@ TEST(GpuTiming, UnsupportedTimingIsNotZeroTime) {
     EXPECT_FALSE(gpu_timing::elapsed_us(0, 1, 64, -1));
     EXPECT_FALSE(gpu_timing::elapsed_us(0, 1, 64, std::numeric_limits<double>::quiet_NaN()));
 }
+
+TEST(DisplayRate, CountsDisplayTimesIndependentlyOfGuestFrames) {
+    for (const uint32_t rate : { 15u, 30u, 60u }) {
+        gpu_timing::DisplayRate display;
+        constexpr uint64_t start = 43'470'166'382'000;
+        EXPECT_EQ(display.reported_fps(start), 0);
+        for (uint32_t i = 0; i <= rate; ++i) {
+            const auto time = start + i * 1'000'000'000ULL / rate;
+            display.record(time);
+            display.record(0);
+            display.record(time);
+            display.record(time - 1);
+        }
+        EXPECT_EQ(display.reported_fps(start + 1'200'000'000), rate);
+    }
+}
+
+TEST(DisplayRate, DiscardsStaleSamplesAfterPause) {
+    gpu_timing::DisplayRate display;
+    for (uint64_t t = 1'000'000'000; t <= 2'000'000'000; t += 50'000'000)
+        display.record(t);
+    EXPECT_EQ(display.reported_fps(2'100'000'000), 20);
+    EXPECT_EQ(display.reported_fps(5'000'000'000), 0);
+    display.record(5'000'000'000);
+    EXPECT_EQ(display.reported_fps(5'100'000'000), 0);
+    for (uint64_t t = 5'100'000'000; t <= 6'000'000'000; t += 100'000'000)
+        display.record(t);
+    EXPECT_EQ(display.reported_fps(6'000'000'000), 10);
+}

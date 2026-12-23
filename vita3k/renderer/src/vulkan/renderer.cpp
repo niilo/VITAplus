@@ -40,6 +40,7 @@
 #include <util/android_driver.h>
 #include <util/log.h>
 #include <util/mem_snapshot.h>
+#include <util/perf_log.h>
 #include <vkutil/vkutil.h>
 
 #include <overlay/display_manager.h>
@@ -766,8 +767,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         };
 
 #ifdef __ANDROID__
-        if (config.perf_log)
-            optional_extensions.emplace(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, &screen_renderer.supports_display_timing);
+        // The performance overlay can be turned on after device creation.
+        optional_extensions.emplace(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, &screen_renderer.supports_display_timing);
 #endif
 
         std::string available_extensions;
@@ -1424,7 +1425,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         frame = display.next_rendered_frame;
     }
 
-    update_overlays();
+    const uint32_t display_fps = perf_overlay.enabled && screen_renderer.supports_display_timing
+        ? screen_renderer.display_rate.reported_fps(static_cast<uint64_t>(perf_log::now_us()) * 1000)
+        : 0;
+    update_overlays(display_fps);
     bool has_overlays = false;
     if (overlay_manager) {
         overlay_manager->lock_shared();

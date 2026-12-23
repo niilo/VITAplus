@@ -24,7 +24,54 @@ class BenchmarkTests(unittest.TestCase):
     def test_display_gaps_skip_missing_ids_and_use_display_order(self):
         data = {"display": [["500000", "8"], ["10000", "2"], ["76600", "3"]]}
         result = benchmark.diagnostics(data, 0)
-        self.assertIn("66.60 ms", result[1])
+        self.assertTrue(any("66.60 ms" in row and "consecutive" in row for row in result))
+        self.assertTrue(any("longest 423.40 ms" in row for row in result))
+
+    def test_30_presents_and_15_display_times_per_second(self):
+        data = {
+            "presents": [[str(i * 1_000_000 // 30), "0"] for i in range(1800)],
+            "display": [[str(i * 1_000_000 // 15), str(i * 2)] for i in range(1, 901)],
+            "display_queries": [["1", "4", "4", "2", "0"], ["2", "8", "4", "3", "1"]],
+        }
+        data["display"].append(data["display"][-1])
+        summary = "\n".join(benchmark.diagnostics(data, 0))
+        self.assertIn("900 distinct, 15.00 per second", summary)
+        self.assertIn("median 66.67 ms", summary)
+        self.assertIn("8 records, 3 invalid, 1 incomplete", summary)
+
+    def test_check_limits_reads_game_mode_and_keeps_unrelated_output_private(self):
+        values = ["current mode: PERFORMANCE, available game modes: [STANDARD,PERFORMANCE]",
+                  "[Game Mode:2,Scaling:1.0,Use Angle:false,Fps:30,Loading Boost Duration:0]",
+                  "mode=2,fps=60:mode=3,fps=15,other=unrelated", "0"]
+        with patch.object(benchmark, "adb", side_effect=values) as adb:
+            result = "\n".join(benchmark.check_limits())
+        self.assertIn("performance limit (current mode)  30 FPS", result)
+        self.assertIn("battery limit  15 FPS", result)
+        self.assertIn("battery saver  off", result)
+        self.assertNotIn("unrelated", result)
+        self.assertEqual([call.args[1] for call in adb.call_args_list], [
+            "cmd game list-modes " + benchmark.PACKAGE, "cmd game list-configs " + benchmark.PACKAGE,
+            "device_config get game_overlay " + benchmark.PACKAGE, "settings get global low_power"])
+
+    def test_check_limits_older_android_without_game_commands(self):
+        with patch.object(benchmark, "adb", side_effect=["", "", "mode=2,fps=0:mode=3,fps=30", "1"]):
+            report = "\n".join(benchmark.check_limits())
+        self.assertIn("performance limit  no override", report)
+        self.assertIn("battery limit  30 FPS", report)
+        self.assertNotIn("(current mode)", report)
+        self.assertIn("battery saver  on", report)
+
+    def test_unavailable_configuration_does_not_claim_there_is_no_cap(self):
+        with patch.object(benchmark, "adb", return_value=""):
+            self.assertIn("configuration unavailable", "\n".join(benchmark.check_limits()))
+        with patch.object(benchmark, "adb", side_effect=["", "", "null", "0"]):
+            self.assertIn("no Game Mode FPS configuration", "\n".join(benchmark.check_limits()))
+
+    def test_limits_only_skips_gameplay_and_does_not_pull_any_files(self):
+        with patch.object(benchmark, "adb", return_value="") as adb, \
+                patch.object(benchmark.shutil, "which", return_value="adb"), patch("builtins.print"):
+            benchmark.capture(30, limits_only=True)
+        self.assertTrue(all(call.args[0] in ("get-state", "shell") for call in adb.call_args_list))
 
     def test_build_header_can_precede_several_game_launches(self):
         log = "Vita3K+ v1.3.8-dev.42 1030842-28832577b\n" + "Booting game\ndriverID: Previous\n" * 10

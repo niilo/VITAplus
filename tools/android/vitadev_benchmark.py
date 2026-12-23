@@ -8,6 +8,7 @@ import io
 import math
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 import time
@@ -16,7 +17,8 @@ from datetime import datetime
 from pathlib import Path
 
 
-ROOT = "/sdcard/Android/data/org.vita3k.emulator.debug/files"
+PACKAGE = "org.vita3k.emulator.debug"
+ROOT = f"/sdcard/Android/data/{PACKAGE}/files"
 SECONDS = 60
 US = 1_000_000
 HEADERS = {
@@ -27,6 +29,7 @@ HEADERS = {
     "gpu_segments": "steady_us,frame,draws,width,height,gpu_us",
     "present_calls": "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
     "display": "steady_us,present_id",
+    "display_queries": "steady_us,present_id,returned,valid,incomplete",
     "renderer_frames": "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
 }
 
@@ -59,7 +62,7 @@ def read_rows(name):
         if name == "frames":
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", row[1]):
                 raise RuntimeError("Unexpected game ID.")
-        elif name in {"present_calls", "display", "renderer_frames"}:
+        elif name in {"present_calls", "display", "display_queries", "renderer_frames"}:
             if not all(v.isdigit() for v in row[1:]):
                 raise RuntimeError("Unexpected value in " + name + ".csv.")
         elif any(not re.fullmatch(r"-?\d+(?:\.\d+)?", v) for v in row[1:] if v):
@@ -67,6 +70,48 @@ def read_rows(name):
     if name == "frames" and not rows:
         raise RuntimeError("No frames yet. Start the game and wait for gameplay.")
     return rows
+
+
+def check_limits():
+    """Read only VITAdev's Game Mode settings and the system battery saver flag."""
+    modes = {"1": "standard", "2": "performance", "3": "battery", "4": "custom"}
+
+    def query(command):
+        try:
+            return adb("shell", command, optional=True).strip()
+        except subprocess.TimeoutExpired:
+            return ""
+
+    active = query(f"cmd game list-modes {PACKAGE}")
+    config = query(f"cmd game list-configs {PACKAGE}")
+    overlay = query(f"device_config get game_overlay {PACKAGE}")
+    saver = query("settings get global low_power")
+    current = re.search(r"current mode:\s*(standard|performance|battery|custom|[1-4])\b", active, re.I)
+    name = current[1].lower() if current else "unavailable"
+    name = modes.get(name, name)
+    result = [f"Android Game Mode for VITAdev  {name}"]
+    # Older Android releases may expose only the device_config defaults.
+    limits = {}
+    for entry in overlay.split(":"):
+        mode = re.search(r"(?:^|,)\s*mode=([1-4])\s*(?:,|$)", entry)
+        fps = re.search(r"(?:^|,)\s*fps=(\d{1,3})\s*(?:,|$)", entry)
+        if mode and fps:
+            limits[modes[mode[1]]] = int(fps[1])
+    for mode, fps in re.findall(r"Game Mode:\s*([1-4])\s*,[^\]]*?Fps:\s*(\d{1,3})\s*[,\]]", config, re.I):
+        limits[modes[mode]] = int(fps)
+    if limits:
+        for mode, fps in limits.items():
+            rate = f"{fps} FPS" if fps else "no override"
+            selected = " (current mode)" if mode == name else ""
+            result.append(f"Configured {mode} limit{selected}  {rate}")
+    elif overlay == "null" or "No interventions found for " + PACKAGE in config:
+        result.append("Android reports no Game Mode FPS configuration for VITAdev.")
+    else:
+        result.append("Android Game Mode FPS configuration unavailable.")
+    if saver in ("0", "1"):
+        result.append("Android battery saver  " + ("on" if saver == "1" else "off"))
+    result.append("AYANEO-specific limits may be separate from Android Game Mode.")
+    return result
 
 
 def details():
@@ -124,16 +169,28 @@ def diagnostics(captured, start):
         for column, label in enumerate(("Image acquisition", "Image fence wait", "Queue submit", "Queue present"), 2):
             elapsed, when = max((int(row[column]), int(row[0])) for row in calls)
             result.append(f"Longest {label.lower()}  {elapsed / 1000:.2f} ms at {(when - start) / US:.3f} s")
-    display = sorted((int(row[0]), int(row[1])) for row in captured.get("display", []))
+    display = sorted((int(row[0]), int(row[1])) for row in captured.get("display", []) if int(row[0]) and int(row[1]))
     if display:
-        result.append(f"Display timestamps reported by Vulkan  {len(display)}")
+        times = sorted({t for t, _ in display})
+        result.append(f"Vulkan display timestamps  {len(times)} distinct, {len(times) / SECONDS:.2f} per second")
+        if len(times) > 1:
+            intervals = [(b - a) / 1000 for a, b in zip(times, times[1:])]
+            result.append(f"Reported display intervals  median {median(intervals):.2f} ms, longest {max(intervals):.2f} ms")
         # A missing ID can mean the driver did not report a timestamp.
         gaps = [((b - a) / 1000, b) for (a, i), (b, j) in zip(display, display[1:]) if j == i + 1]
         if gaps:
             elapsed, when = max(gaps)
             result.append(f"Longest display interval between consecutive IDs  {elapsed:.2f} ms at {(when - start) / US:.3f} s")
+        if len(display) > 1:
+            skipped = sum(j > i + 1 for (_, i), (_, j) in zip(display, display[1:]))
+            if skipped:
+                result.append(f"Display intervals with missing present IDs  {skipped}/{len(display) - 1}. Some timestamps may be unavailable.")
     else:
         result.append("Display timing unavailable. Present calls alone cannot measure screen cadence.")
+    queries = captured.get("display_queries", [])
+    if queries:
+        returned, valid, incomplete = (sum(int(row[i]) for row in queries) for i in (2, 3, 4))
+        result.append(f"Vulkan timing queries  {returned} records, {returned - valid} invalid, {incomplete} incomplete batches")
     renderer = captured.get("renderer_frames", [])
     if renderer:
         totals = [sum(int(row[i]) for row in renderer) for i in range(2, 7)]
@@ -161,7 +218,7 @@ def summarize(rows, start, target):
         f"Game  {rows[0][1]}",
         f"Duration  {SECONDS} seconds",
         f"Target  {target} FPS",
-        f"Average  {len(times) / SECONDS:.2f} FPS",
+        f"Guest average  {len(times) / SECONDS:.2f} FPS",
         f"Slowest one-second window  {lowest} frames starting at {(when - start) / US:.3f} s",
         f"Seconds at {target - 1} FPS or higher  {sum(c >= target - 1 for c in counts)}/{SECONDS}",
         f"99th percentile frame interval  {p99:.2f} ms",
@@ -170,10 +227,14 @@ def summarize(rows, start, target):
     ]
 
 
-def capture(target):
+def capture(target, limits_only=False):
     if not shutil.which("adb"):
         raise RuntimeError("Install Android platform tools and put adb on your PATH.")
     adb("get-state")
+    limits = check_limits()
+    print("\n".join(limits))
+    if limits_only:
+        return
     print("Enable Performance Log before launching the game. Load your checkpoint.")
     input("When you are in gameplay, press Enter and keep playing. ")
     first = read_rows("frames")
@@ -198,7 +259,7 @@ def capture(target):
         selected = [r for r in rows if start <= int(r[0]) < end]
         if selected:
             captured[name] = selected
-    summary = summarize(captured.get("frames", []), start, target) + diagnostics(captured, start) + details()
+    summary = summarize(captured.get("frames", []), start, target) + diagnostics(captured, start) + details() + limits
     summary.append("Recorded CSV files  " + ", ".join(captured))
     missing = [name for name in HEADERS if name not in captured]
     if missing:
@@ -220,8 +281,10 @@ def capture(target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=int, choices=(30, 60), default=30)
+    parser.add_argument("--check-limits", action="store_true", help="Read Android's FPS settings without recording gameplay.")
     try:
-        capture(parser.parse_args().target)
+        args = parser.parse_args()
+        capture(args.target, args.check_limits)
     except (OSError, EOFError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))
     except KeyboardInterrupt:

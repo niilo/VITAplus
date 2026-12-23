@@ -208,9 +208,12 @@ bool ScreenRenderer::setup() {
         state.deep_stencil_use = vk::Format::eD16Unorm;
     }
 
-    // preferred order : mailbox > fifo_relaxed > fifo > whatever
-    // the only drawback for mailbox is that it draws more power, so maybe on a portable device use something else
-    // this one should always be available
+#ifdef VITA3K_TEST_FIFO
+    // FIFO is required on all Vulkan surfaces. Keep the image count and transform unchanged.
+    present_mode = vk::PresentModeKHR::eFifo;
+    LOG_INFO("Android FIFO presentation test enabled");
+#else
+    // Prefer Mailbox, then FIFO Relaxed, then FIFO.
     present_mode = vk::PresentModeKHR::eImmediate;
     const auto present_modes = state.physical_device.getSurfacePresentModesKHR(surface);
     for (const auto &mode : present_modes) {
@@ -229,6 +232,7 @@ bool ScreenRenderer::setup() {
             present_mode = mode;
         }
     }
+#endif
     LOG_INFO("Present mode: {}", vk::to_string(present_mode));
 
     create_render_pass();
@@ -250,6 +254,7 @@ bool ScreenRenderer::setup() {
 }
 
 void ScreenRenderer::create_swapchain() {
+    display_rate = {};
     surface_capabilities = state.physical_device.getSurfaceCapabilitiesKHR(surface);
 
     if (surface_capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
@@ -592,7 +597,7 @@ void ScreenRenderer::render(vk::ImageView image_view, vk::ImageLayout layout, co
 #endif
 }
 
-void ScreenRenderer::log_display_times() {
+void ScreenRenderer::poll_display_times(bool log) {
     // Android reports past displays asynchronously on CLOCK_MONOTONIC.
     // A fixed buffer avoids a count query and an allocation each time.
     std::array<VkPastPresentationTimingGOOGLE, 16> timings;
@@ -602,11 +607,19 @@ void ScreenRenderer::log_display_times() {
         LOG_WARN_ONCE("Display timing query failed with Vulkan result {}", static_cast<int>(result));
         return;
     }
+    uint32_t valid = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &timing = timings[i];
-        if (timing.actualPresentTime && timing.presentID)
+        if (!timing.actualPresentTime || !timing.presentID)
+            continue;
+        ++valid;
+        display_rate.record(timing.actualPresentTime);
+        if (log)
             perf_log::write("display", "steady_us,present_id", fmt::format("{},{}", timing.actualPresentTime / 1000, timing.presentID));
     }
+    if (log)
+        perf_log::write("display_queries", "steady_us,present_id,returned,valid,incomplete",
+            fmt::format("{},{},{},{},{}", perf_log::now_us(), present_id, count, valid, result == VK_INCOMPLETE ? 1 : 0));
 }
 
 void ScreenRenderer::swap_window() {
@@ -640,9 +653,9 @@ void ScreenRenderer::swap_window() {
         .pImageIndices = &swapchain_image_idx,
     };
 
-    const bool query_display = measure && supports_display_timing && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE;
+    const bool query_display = (measure || state.perf_overlay.enabled) && supports_display_timing && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPastPresentationTimingGOOGLE;
     // A zero desired time leaves presentation scheduling to the driver.
-    const vk::PresentTimeGOOGLE time{ .presentID = measure ? ++present_id : 0, .desiredPresentTime = 0 };
+    const vk::PresentTimeGOOGLE time{ .presentID = (measure || query_display) ? ++present_id : 0, .desiredPresentTime = 0 };
     const vk::PresentTimesInfoGOOGLE times{ .swapchainCount = 1, .pTimes = &time };
     if (query_display)
         present_info.pNext = &times;
@@ -654,9 +667,9 @@ void ScreenRenderer::swap_window() {
         perf_log::write("present_calls", "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
             fmt::format("{},{},{},{},{},{},{},{},{}", now, present_id, acquire_us, image_wait_us, submitted - submit_start, now - present_start,
                 static_cast<uint32_t>(surface_capabilities.currentTransform), static_cast<uint32_t>(vk::SurfaceTransformFlagBitsKHR::eIdentity), static_cast<int>(present_mode)));
-        if (query_display && present_id % 4 == 0 && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR))
-            log_display_times();
     }
+    if (query_display && present_id % 4 == 0 && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR))
+        poll_display_times(measure);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
         need_rebuild = true;
         rebuild_reason = result == vk::Result::eErrorOutOfDateKHR ? "present: out of date" : "present: surface lost";

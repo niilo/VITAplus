@@ -88,7 +88,7 @@ std::vector<uint32_t> State::dump_frame_on_render_thread(DisplayState &display, 
     }
 }
 
-void State::update_overlays() {
+void State::update_overlays(uint32_t display_fps) {
     if (!overlay_manager)
         return;
 
@@ -140,7 +140,7 @@ void State::update_overlays() {
         perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
             perf_overlay.max_fps, perf_overlay.ms_per_frame,
             perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset);
+            perf_overlay.current_fps_offset, display_fps);
     } else {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (perf)

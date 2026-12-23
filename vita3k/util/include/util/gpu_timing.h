@@ -23,6 +23,40 @@
 
 namespace gpu_timing {
 
+// Android returns batches of past display times. Measure the intervals between
+// distinct timestamps, independent of how often the renderer polls the driver.
+class DisplayRate {
+    uint64_t start_ns = 0;
+    uint64_t last_ns = 0;
+    uint32_t intervals = 0;
+    uint32_t fps = 0;
+    static constexpr uint64_t second = 1'000'000'000;
+
+public:
+    void record(uint64_t actual_ns) {
+        if (actual_ns <= last_ns)
+            return;
+        if (!last_ns || actual_ns - last_ns > 2 * second) {
+            start_ns = last_ns = actual_ns;
+            intervals = fps = 0;
+            return;
+        }
+        last_ns = actual_ns;
+        ++intervals;
+        const uint64_t elapsed = last_ns - start_ns;
+        if (elapsed >= second) {
+            fps = static_cast<uint32_t>((intervals * second + elapsed / 2) / elapsed);
+            start_ns = last_ns;
+            intervals = 0;
+        }
+    }
+
+    // Zero means that there is no recent measurement.
+    uint32_t reported_fps(uint64_t now_ns) const {
+        return now_ns >= last_ns && now_ns - last_ns <= 2 * second ? fps : 0;
+    }
+};
+
 // Vulkan timestamps wrap at the queue family's timestampValidBits. The
 // interval must be shorter than one counter period to be unambiguous.
 inline std::optional<double> elapsed_us(uint64_t start, uint64_t end, uint32_t valid_bits, double period_ns) {
