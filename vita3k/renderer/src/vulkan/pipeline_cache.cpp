@@ -18,6 +18,7 @@
 #include <renderer/vulkan/pipeline_cache.h>
 
 #include <renderer/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
@@ -1814,6 +1815,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
                 // a worker is compiling it for an earlier draw (a draw that must not be skipped waits for it)
                 if (!use_async_compilation || !must_not_skip_draw(record, consider_for_async))
                     return nullptr;
+                const SlowOperation wait_time(context.scene_start_us != 0, "pipeline_wait");
                 while (it->second == pipeline_compiling)
                     std::this_thread::yield();
                 return it->second == pipeline_failed ? nullptr : it->second;
@@ -1902,6 +1904,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (compile_pipeline_async && probe_before_defer && support_cache_only_creation) {
         // the driver can already hold this pipeline, for example the same shaders with other render state, and then
         // hands it over without compiling
+        const SlowOperation probe_time(context.scene_start_us != 0, "pipeline_probe");
         const vk::Pipeline probed = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem, true);
         if (probed) {
             next_pipeline_cache_save = now_s() + pipeline_cache_save_delay;
@@ -1931,7 +1934,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
 
         return nullptr;
     } else {
-        // can't wait, compile it right now
+        const SlowOperation compile_time(context.scene_start_us != 0, "pipeline_compile");
         vk::Pipeline result = compile_pipeline(type, render_pass, *vertex_program_binding, *fragment_program_binding, record, static_cast<bool>(record.color_surface.data), context.shader_hints, has_casts, mem);
 
         const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();

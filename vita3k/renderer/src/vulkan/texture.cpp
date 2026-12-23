@@ -20,6 +20,7 @@
 #include <bit>
 #include <chrono>
 #include <cpu/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 
 #include <renderer/vulkan/gxm_to_vulkan.h>
@@ -248,11 +249,9 @@ void VKTextureCache::cleanup() {
 }
 
 void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config) {
-    // why are we doing this here?
-    // well textures are synced right before the draw
-    // in particular, we know that the scissor is the correct one for the upcoming draw
-    // and the texture copy needs to be in the correct prerender command for it to render fine
-    // so start a new recording right now if the macroblock has changed
+    const SlowOperation texture_time(context.scene_start_us != 0, "texture");
+    // The scissor now matches the upcoming draw. Select the macroblock
+    // before recording its texture copies.
     context.check_for_macroblock_change(false);
 
     bool is_vertex = index >= SCE_GXM_MAX_TEXTURE_UNITS;

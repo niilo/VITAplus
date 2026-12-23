@@ -74,6 +74,47 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("227.00 ms starting at 1.000 s", result)
         self.assertIn("queue 215.00 ms, sync 0.50 ms, commands 10.00 ms, display 1.50 ms", result)
 
+    def test_invalid_gpu_span_does_not_hide_or_distort_other_frames(self):
+        data = {"gpu_frames": [["100", "9", "1", "1", "0", "14660130577482.168"]],
+                "gpu_segments": [["100", "9", "340", "1920", "1088", "68815.832"]]}
+        self.assertEqual(benchmark.gpu_report(data, 30), ["GPU frames excluded for implausible timestamps  1"])
+        data["gpu_frames"].append(["200", "10", "1", "1", "0", "31000"])
+        data["gpu_segments"].append(["200", "10", "300", "1920", "1088", "30000"])
+        result = "\n".join(benchmark.gpu_report(data, 30))
+        self.assertIn("30.00 ms average", result)
+        self.assertIn("0/1 complete frames", result)
+
+    def test_slow_operations_match_command_batch_and_do_not_sum_nested_work(self):
+        data = {
+            "render_loop": [["101000", "5000", "10000", "180000", "1000"],
+                            ["301000", "250000", "0", "10000", "500"]],
+            "render_cpu": [["301000", "8000"], ["101000", "46000"]],
+            "slow_operations": [["152000", "pipeline_wait", "130000"], ["151000", "draw", "135000"],
+                                ["120000", "draw", "3000"], ["296000", "texture", "5000"]],
+        }
+        result = benchmark.stall_report(data, 1000)
+        self.assertIn("180.00 ms at 0.100 s", result[0])
+        self.assertIn("195.00 ms elapsed, 46.00 ms of render thread CPU time", result[1])
+        self.assertIn("draw 135.00 ms, pipeline wait 130.00 ms", result[2])
+        self.assertNotIn("texture", result[2])
+        self.assertIn("Operations lasting at least 2 ms (draw)  2 recorded", "\n".join(result))
+        self.assertEqual(benchmark.stall_report({}, 0), [])
+
+    def test_reports_skipped_scans_without_any_remaining_scans(self):
+        data = {"index_skips": [["100", "7", "4096", "8192"], ["200", "3", "262144", "1048576"]]}
+        result = "\n".join(benchmark.diagnostics(data, 0))
+        self.assertIn("Guest index scans avoided  10 draws, 266240 indices, 1.0 MiB", result)
+
+    def test_replay_copy_report_separates_live_targets_and_snapshots(self):
+        rows = [["123", "8", "768", "1024", "10", "2", "20"],
+                ["234", "16", "768", "1024", "9", "3", "20"],
+                ["334", "16", "960", "544", "8", "0", "0"]]
+        result = benchmark.replay_copy_report(rows)
+        self.assertEqual(len(result), 2)
+        self.assertIn("768x1024 across 2 sampled segments", result[0])
+        self.assertIn("19 live copies, 5 snapshot copies, 40 snapshot copies avoided", result[0])
+        self.assertIn("8 live copies, 0 snapshot copies, 0 snapshot copies avoided", result[1])
+
     def test_restart_counts_group_by_framebuffer_and_keep_single_pass_samples(self):
         rows = [r.split(",") for r in (
             "100,7,768,1024,44,0,9,10,20,7,5,1,0,3",
@@ -98,6 +139,12 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_counter_validation_rejects_impossible_totals(self):
         for channel, row in (("render_passes", "100,7,768,1024,44,0,9,10,20,7,5,0,0,3"),
+                             ("index_skips", "100,2,1,2"),
+                             ("index_skips", "100,1,3,7"),
+                             ("slow_operations", "100,unknown,16000"),
+                             ("slow_operations", "100,draw,100"),
+                             ("render_cpu", "100,-1"),
+                             ("replay_copies", "100,1,768,1024,1,-1,0"),
                              ("index_scans", "100,0,3,15,30,4,500")):
             with patch.object(benchmark, "adb", return_value=benchmark.HEADERS[channel] + "\n" + row + "\n"):
                 with self.assertRaisesRegex(RuntimeError, channel):
@@ -204,6 +251,10 @@ class BenchmarkTests(unittest.TestCase):
             "renderer_frames": lines("renderer_frames", "3035000,10,15,12,4,8,4096,6500,500,700"),
             "gpu_phases": lines("gpu_phases", "3010000,8,2,20,1,1,0,50.2,11234.0,12.0,1.3"),
             "render_loop": lines("render_loop", "3010000,900,20,10000,500"),
+            "render_cpu": lines("render_cpu", "3010000,5000"),
+            "slow_operations": lines("slow_operations", "3011000,pipeline_compile,8000"),
+            "index_skips": lines("index_skips", "3020000,4,1000,2000"),
+            "replay_copies": lines("replay_copies", "3010000,8,768,1024,2,1,3"),
             "guest_scenes": lines("guest_scenes", "3020000,300,200,100,10"),
             "index_scans": lines("index_scans", "3020000,0,7,4096,8192,6,150000"),
             "render_passes": lines("render_passes", "3010000,8,768,1024,2,1,0,0,1,0,0,0,0,1"),
@@ -231,6 +282,12 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn("MesaTurnip", report)
                 self.assertIn("97.0% average", report)
                 self.assertIn("render_loop.csv", archive.namelist())
+                for channel in ("render_cpu", "slow_operations", "index_skips", "replay_copies"):
+                    self.assertIn(channel + ".csv", archive.namelist())
+                self.assertIn("pipeline compile 8.00 ms", report)
+                self.assertIn("5.00 ms of render thread CPU time", report)
+                self.assertIn("Guest index scans avoided  4 draws", report)
+                self.assertIn("3 snapshot copies avoided", report)
                 self.assertIn("gpu_phases.csv", archive.namelist())
                 self.assertIn("guest_scenes.csv", archive.namelist())
                 self.assertIn("index_scans.csv", archive.namelist())

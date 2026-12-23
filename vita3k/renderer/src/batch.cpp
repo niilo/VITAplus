@@ -36,6 +36,9 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#ifdef __linux__
+#include <time.h>
+#endif
 
 #ifdef TRACY_ENABLE
 #include <tracy/Tracy.hpp>
@@ -319,6 +322,16 @@ void reset_command_list(CommandList &command_list) {
     command_list.last = nullptr;
 }
 
+// The thread clock excludes time asleep or preempted during process_batches.
+static int64_t render_cpu_us() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return static_cast<int64_t>(ts.tv_sec) * 1'000'000 + ts.tv_nsec / 1000;
+#endif
+    return -1;
+}
+
 static void render_loop(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
     if (state.precompile_requested) {
         auto progress_overlay = state.overlay_manager
@@ -391,7 +404,9 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             const bool measure = perf_log::enabled();
             BatchTimings timings;
             const int64_t start = measure ? perf_log::now_us() : 0;
+            const int64_t cpu_start = measure ? render_cpu_us() : -1;
             process_batches(state, state.features, mem, config, 500, measure ? &timings : nullptr);
+            const int64_t cpu_end = cpu_start >= 0 ? render_cpu_us() : -1;
             const int64_t commands_done = measure ? perf_log::now_us() : 0;
 
             if (state.render_abort.load(std::memory_order_relaxed))
@@ -421,6 +436,8 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                 const int64_t commands_us = commands_done - start - timings.queue_us - timings.sync_us;
                 perf_log::write("render_loop", "steady_us,queue_us,sync_us,commands_us,display_us",
                     fmt::format("{},{},{},{},{}", start, timings.queue_us, timings.sync_us, commands_us, perf_log::now_us() - commands_done));
+                if (cpu_start >= 0 && cpu_end >= cpu_start)
+                    perf_log::write("render_cpu", "steady_us,batch_cpu_us", fmt::format("{},{}", start, cpu_end - cpu_start));
             }
 
 #ifdef TRACY_ENABLE

@@ -50,6 +50,9 @@ struct RenderPassStats {
     uint32_t feedback_barriers = 0;
     uint32_t ordered_fetches = 0;
     uint32_t repack_draws = 0;
+    uint32_t replay_live_copies = 0;
+    uint32_t replay_snapshot_copies = 0;
+    uint32_t replay_reuses = 0;
     std::array<uint32_t, static_cast<std::size_t>(PassBreak::Count)> restarts{};
     PassBreak pending = PassBreak::Other;
 

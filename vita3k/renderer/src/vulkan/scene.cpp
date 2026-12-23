@@ -24,6 +24,7 @@
 
 #include <gxm/functions.h>
 #include <renderer/functions.h>
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <shader/spirv_recompiler.h>
 
@@ -420,6 +421,7 @@ static void draw_bounds(const VKContext &context, int32_t &x0, int32_t &y0, int3
 
 void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
     Ptr<void> indices, size_t count, uint32_t instance_count, uint64_t index_snapshot, MemState &mem, const Config &config) {
+    const SlowOperation draw_time(context.scene_start_us != 0, "draw");
     // the mask bit is not emulated here, so a mask-update program would just paint writing_mask over the whole target (gl/draw.cpp skips these too)
     if (!context.state.features.use_mask_bit && context.record.fragment_program_binding->is_maskupdate)
         return;

@@ -178,6 +178,9 @@ struct Context {
         uint64_t indices = 0;
         uint64_t bytes = 0;
         int64_t scan_ns = 0;
+        uint32_t skipped = 0;
+        uint64_t skipped_indices = 0;
+        uint64_t skipped_bytes = 0;
     } index_scans;
     CommandAllocFunc alloc_func;
     CommandFreeFunc free_func;
@@ -231,6 +234,7 @@ struct ProgramBinding {
     std::vector<SceGxmVertexAttribute> attributes;
     // Shared by Vulkan draws and compiler threads. Built before publishing the binding.
     std::shared_ptr<const vulkan::VertexInputLayout> vertex_input;
+    uint32_t direct_streams = 0;
     uint64_t key_hash = 0;
     bool is_maskupdate = false;
 

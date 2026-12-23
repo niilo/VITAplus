@@ -89,6 +89,7 @@ struct CastedTexture {
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
     uint64_t copy_recording = 0;
+    ReplayCopy replay_copy;
 };
 
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
@@ -311,6 +312,7 @@ private:
         ColorSurfaceCacheInfo *info;
         std::function<void(vk::CommandBuffer)> record;
         uint32_t casted_index = UINT32_MAX;
+        std::optional<uint32_t> snapshot_offset = std::nullopt;
     };
     std::vector<PendingCast> pending_casts;
 
@@ -421,7 +423,7 @@ public:
     void perform_pending_casts(VKContext &context, uint16_t vert_texture_count, uint16_t frag_texture_count);
     void flush_all_pending_casts();
     void refresh_casts_drawn_over(uint64_t scene_timestamp, int32_t x0, int32_t y0, int32_t x1, int32_t y1, bool exact_coordinates);
-    void reset_current_target_casts();
+    void reset_current_target_casts(bool first_tile);
     void note_cpu_write(Address address);
 
     void mark_current_surface_blended() {

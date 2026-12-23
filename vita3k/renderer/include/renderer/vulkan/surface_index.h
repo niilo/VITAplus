@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace renderer::vulkan {
@@ -28,6 +29,19 @@ enum struct SurfaceTiling {
     Linear,
     Swizzled,
     Tiled
+};
+
+// A cast destination already identifies the crop and format. The byte offset
+// also distinguishes reads of different parts of a texel. Only the snapshot
+// taken before replay is immutable across tiles.
+struct ReplayCopy {
+    std::optional<uint32_t> source_offset;
+
+    bool reuse(std::optional<uint32_t> offset, bool same_recording, bool raw_attachment) {
+        const bool same = !raw_attachment && same_recording && offset && offset == source_offset;
+        source_offset = raw_attachment ? std::nullopt : offset;
+        return same;
+    }
 };
 
 // A texture can overlap several surfaces. Each entry stores the furthest

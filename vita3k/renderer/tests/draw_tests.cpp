@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <renderer/vertex_streams.h>
 #include <renderer/vulkan/render_pass_stats.h>
 #include <renderer/vulkan/surface_index.h>
 
@@ -24,10 +25,54 @@
 #include <cstdint>
 #include <map>
 #include <random>
+#include <vector>
 
 namespace {
 
 using namespace renderer::vulkan;
+
+TEST(DirectStreams, BindsEachStreamOnceInAscendingOrderOnlyForImmediateDrawsWithoutSnapshots) {
+    struct Attribute {
+        unsigned streamIndex;
+    };
+    struct Layout {
+        bool repack;
+    };
+    std::array<Attribute, 4> attributes{ { { 15 }, { 0 }, { 6 }, { 0 } } };
+    std::array<Layout, 16> layouts{};
+    const uint32_t mask = renderer::direct_stream_mask(attributes, layouts, 16);
+    std::vector<unsigned> bound;
+    const auto bind = [&](unsigned i) { bound.push_back(i); };
+    EXPECT_FALSE(renderer::bind_direct_streams(mask, false, false, bind));
+    EXPECT_FALSE(renderer::bind_direct_streams(mask, true, false, bind));
+    EXPECT_FALSE(renderer::bind_direct_streams(mask, false, true, bind));
+    EXPECT_FALSE(renderer::bind_direct_streams(0, true, true, bind));
+    EXPECT_TRUE(bound.empty());
+    EXPECT_TRUE(renderer::bind_direct_streams(mask, true, true, bind));
+    EXPECT_EQ(bound, (std::vector<unsigned>{ 0, 6, 15 }));
+    layouts[6].repack = true;
+    EXPECT_EQ(renderer::direct_stream_mask(attributes, layouts, 16), 0u);
+    layouts[6].repack = false;
+    EXPECT_EQ(renderer::direct_stream_mask(attributes, layouts, 15), 0u);
+    attributes[1].streamIndex = 32;
+    EXPECT_EQ(renderer::direct_stream_mask(attributes, layouts, 33), 0u);
+}
+
+TEST(ReplayCopy, OnlyReusesTheSameImmutableSourceWithinOneRecording) {
+    ReplayCopy copy{};
+    EXPECT_FALSE(copy.reuse(0, false, false));
+    EXPECT_TRUE(copy.reuse(0, true, false));
+    EXPECT_FALSE(copy.reuse(4, true, false));
+    EXPECT_TRUE(copy.reuse(4, true, false));
+    EXPECT_FALSE(copy.reuse(std::nullopt, true, false));
+    EXPECT_FALSE(copy.reuse(std::nullopt, true, false));
+    EXPECT_FALSE(copy.reuse(4, true, false));
+    EXPECT_FALSE(copy.reuse(4, true, true));
+    EXPECT_FALSE(copy.reuse(4, true, false));
+    EXPECT_FALSE(copy.reuse(4, false, false));
+    copy = {};
+    EXPECT_FALSE(copy.reuse(4, true, false));
+}
 
 TEST(FramebufferFeedback, UsesRasterOrderOnlyForLocalReadsWithTheFeatureEnabled) {
     for (bool ordered : { false, true }) {

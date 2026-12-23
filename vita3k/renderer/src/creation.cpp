@@ -22,6 +22,7 @@
 #include <renderer/driver_functions.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
+#include <renderer/vertex_streams.h>
 
 #include <renderer/gl/functions.h>
 #include <renderer/gl/state.h>
@@ -382,8 +383,11 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
 }
 
 void prepare_vertex_input(State &state, ProgramBinding &binding) {
-    if (state.current_backend == Backend::Vulkan)
-        binding.vertex_input = static_cast<vulkan::VKState &>(state).pipeline_cache.create_vertex_input(binding);
+    if (state.current_backend != Backend::Vulkan)
+        return;
+    binding.vertex_input = static_cast<vulkan::VKState &>(state).pipeline_cache.create_vertex_input(binding);
+    if (state.features.enable_memory_mapping && state.mapping_method == MappingMethod::PageTable && binding.streams.size() <= SCE_GXM_MAX_VERTEX_STREAMS)
+        binding.direct_streams = direct_stream_mask(binding.attributes, binding.vertex_input->streams, static_cast<uint32_t>(binding.streams.size()));
 }
 
 void warm_pipeline(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment) {

@@ -281,8 +281,24 @@ void VKSurfaceCache::record_pending_cast(PendingCast &cast, VKContext &context) 
     const bool other_surface = casted && last_written_surface && !own_target && context.is_recording && context.prerender_cmd;
     const bool copied_in_this_recording = casted && casted->copy_recording == context.recording_serial;
     const bool other_before_scene = record_other_surface_casts_before_scene && !pre_scene && other_surface && !copied_in_this_recording;
-    if (casted)
+    if (casted) {
+        const bool replay = own_target && context.macrotile_replay.active;
+        // A live target can change after each draw. A raw attachment can also
+        // change which image supplies the data when blending starts.
+        const bool reuse = casted->replay_copy.reuse(replay ? cast.snapshot_offset : std::nullopt,
+            copied_in_this_recording, cast.info->raw_image != nullptr);
+        if (replay && context.gpu_phases) {
+            if (reuse)
+                ++context.gpu_phases->replay_reuses;
+            else if (cast.snapshot_offset)
+                ++context.gpu_phases->replay_snapshot_copies;
+            else
+                ++context.gpu_phases->replay_live_copies;
+        }
+        if (reuse)
+            return;
         casted->copy_recording = context.recording_serial;
+    }
     if (pre_scene) {
         cast.record(context.prerender_cmd);
         return;
@@ -355,11 +371,14 @@ void VKSurfaceCache::refresh_casts_drawn_over(const uint64_t scene_timestamp, co
     }
 }
 
-void VKSurfaceCache::reset_current_target_casts() {
+void VKSurfaceCache::reset_current_target_casts(bool first_tile) {
     if (!last_written_surface)
         return;
-    for (CastedTexture &casted : last_written_surface->casted_textures)
+    for (CastedTexture &casted : last_written_surface->casted_textures) {
         casted.scene_timestamp = 0;
+        if (first_tile)
+            casted.replay_copy = {};
+    }
 }
 
 void VKSurfaceCache::perform_pending_casts(VKContext &context, uint16_t vert_texture_count, uint16_t frag_texture_count) {
@@ -1582,7 +1601,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
             casted->texture.transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
         };
 
-        pending_casts.push_back({ casted->texture.view, casted->alt_gamma_view, &info, std::move(record_cast), static_cast<uint32_t>(casted_index) });
+        pending_casts.push_back({ casted->texture.view, casted->alt_gamma_view, &info, std::move(record_cast),
+            static_cast<uint32_t>(casted_index), pre_scene_image ? std::optional{ data_delta } : std::nullopt });
 
         const bool base_is_srgb = casted->texture.format == vk::Format::eR8G8B8A8Srgb;
         const bool use_alt_view = casted->alt_gamma_view && (is_srgb != base_is_srgb);

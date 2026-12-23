@@ -30,8 +30,12 @@ HEADERS = {
     "gpu_segments": "steady_us,frame,draws,width,height,gpu_us",
     "gpu_phases": "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
     "render_loop": "steady_us,queue_us,sync_us,commands_us,display_us",
+    "render_cpu": "steady_us,batch_cpu_us",
+    "slow_operations": "steady_us,operation,elapsed_us",
     "guest_scenes": "steady_us,build_us,finish_us,snapshot_us,submit_us",
     "index_scans": "steady_us,deferred,scans,indices,bytes,snapshots_off,scan_ns",
+    "index_skips": "steady_us,skipped,indices,bytes",
+    "replay_copies": "steady_us,frame,width,height,live,snapshot,reused",
     "render_passes": "steady_us,frame,width,height,passes,feedback_barriers,ordered_fetches,target_copies,other_copies,macroblocks,replays,interlocks,other_restarts,repack_draws",
     "texture_uploads": "steady_us,frame,tail_reuses,allocations,waits,flushes,wait_us,allocation_us,image_us,layout_us",
     "present_calls": "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
@@ -40,6 +44,10 @@ HEADERS = {
     "renderer_frames": "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
 }
 GPU_SAMPLE_HEADER = "elapsed_ms,gpu_busy_pct,gpuclk_hz,max_gpuclk_hz,throttling"
+SLOW_OPERATIONS = {
+    "draw", "texture", "pipeline_wait", "pipeline_probe", "pipeline_compile", "queue_submit",
+    "surface_sync", "vertex_wait", "texture_config", "texture_upload", "texture_protect", "texture_finish",
+}
 
 
 def adb(*args, optional=False, timeout=30):
@@ -70,7 +78,11 @@ def read_rows(name):
         if name == "frames":
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", row[1]):
                 raise RuntimeError("Unexpected game ID.")
+        elif name == "slow_operations":
+            if row[1] not in SLOW_OPERATIONS or not row[2].isdigit() or int(row[2]) < 2000:
+                raise RuntimeError("Unexpected value in slow_operations.csv.")
         elif name in {"present_calls", "display", "display_queries", "renderer_frames", "render_loop",
+                      "render_cpu", "replay_copies", "index_skips",
                       "guest_scenes", "texture_uploads", "index_scans", "render_passes"}:
             if not all(v.isdigit() for v in row[1:]):
                 raise RuntimeError("Unexpected value in " + name + ".csv.")
@@ -78,6 +90,10 @@ def read_rows(name):
                 raise RuntimeError("Inconsistent restart counts in render_passes.csv.")
             if name == "index_scans" and (row[1] not in ("0", "1") or int(row[5]) > int(row[2])):
                 raise RuntimeError("Inconsistent counts in index_scans.csv.")
+            if name == "index_skips":
+                skipped, indices, size = map(int, row[1:])
+                if not 0 < skipped <= indices or not 2 * indices <= size <= 4 * indices or size % 2:
+                    raise RuntimeError("Inconsistent counts in index_skips.csv.")
         elif name == "gpu_phases":
             if not all(v.isdigit() for v in row[1:7]) or not all(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in row[7:]):
                 raise RuntimeError("Unexpected value in gpu_phases.csv.")
@@ -225,12 +241,18 @@ def gpu_report(captured, target):
     phases = {(row[1], row[0]): row for row in captured.get("gpu_phases", [])}
     totals, longest, sampled = [], [], []
     with_phases, without_phases = [], []
+    rejected = 0
     for start, frame, count, measured, skipped, span in captured.get("gpu_frames", []):
         rows = segments.get(frame, [])
         if (not rows or not span or skipped != "0" or count != measured or str(len(rows)) != count
                 or rows[0][0] != start or any(not row[5] for row in rows)):
             continue
         times = [float(row[5]) / 1000 for row in rows]
+        # A reversed GPU timestamp can look like nearly a full counter period.
+        # Keep the original data in the ZIP and exclude it from the averages.
+        if not 0 <= float(span) <= SECONDS * US or any(not 0 <= ms <= SECONDS * 1000 for ms in times):
+            rejected += 1
+            continue
         totals.append(sum(times))
         index = times.index(max(times))
         longest.append(times[index])
@@ -241,11 +263,12 @@ def gpu_report(captured, target):
             with_phases.append(totals[-1])
         elif not any((frame, r[0]) in phases for r in rows):
             without_phases.append(totals[-1])
+    warning = [f"GPU frames excluded for implausible timestamps  {rejected}"] if rejected else []
     if not totals or not sum(totals):
-        return []
+        return warning
     p95 = sorted(totals)[math.ceil(0.95 * len(totals)) - 1]
     over = sum(total > 1000 / target for total in totals)
-    result = [
+    result = warning + [
         f"Sum of GPU segment times  {mean(totals):.2f} ms average, {p95:.2f} ms at the 95th percentile",
         f"GPU segment sums over {1000 / target:.2f} ms  {over}/{len(totals)} complete frames",
         f"Longest segment per frame  {mean(longest):.2f} ms average, {sum(longest) / sum(totals):.1%} of summed time",
@@ -305,6 +328,51 @@ def index_scan_report(rows):
         f"Index data scanned  {indices} indices, {size / 2**20:.1f} MiB",
         f"Index scan time  {duration / 1e6:.2f} ms total, {peak / 1e6:.2f} ms maximum in one scene or list",
     ]
+
+
+def replay_copy_report(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[tuple(row[2:4])].append(tuple(map(int, row[4:])))
+    result = []
+    for (width, height), samples in sorted(groups.items()):
+        live, snapshot, reused = map(sum, zip(*samples))
+        result.append(f"Tile replay at {width}x{height} across {len(samples)} sampled segments with copy requests  "
+                      f"{live} live copies, {snapshot} snapshot copies, {reused} snapshot copies avoided")
+    return result
+
+
+def stall_report(captured, start):
+    loops = captured.get("render_loop", [])
+    operations = captured.get("slow_operations", [])
+    if not operations and not captured.get("render_cpu"):
+        return []
+    result = []
+    if loops:
+        loop = max(loops, key=lambda row: int(row[3]))
+        begin, queue, sync, commands = map(int, loop[:4])
+        elapsed = queue + sync + commands
+        result.append(f"Most time processing commands  {commands / 1000:.2f} ms at {(begin - start) / US:.3f} s")
+        cpu = next((int(row[1]) for row in captured.get("render_cpu", []) if int(row[0]) == begin), None)
+        if cpu is not None:
+            result.append(f"Same batch including queue and sync waits  {elapsed / 1000:.2f} ms elapsed, "
+                          f"{cpu / 1000:.2f} ms of render thread CPU time")
+        # An upload can be nested inside a texture bind. Never sum nested intervals.
+        inside = [row for row in operations if begin <= int(row[0]) and int(row[0]) + int(row[2]) <= begin + elapsed]
+        if inside:
+            peaks = {}
+            for _, name, duration in inside:
+                peaks[name] = max(peaks.get(name, 0), int(duration))
+            result.append("Longest operations in that batch (may overlap)  " + ", ".join(
+                f"{name.replace('_', ' ')} {value / 1000:.2f} ms" for name, value in sorted(peaks.items())))
+    grouped = defaultdict(list)
+    for timestamp, name, duration in operations:
+        grouped[name].append((int(duration), int(timestamp)))
+    for name, values in sorted(grouped.items()):
+        duration, timestamp = max(values)
+        result.append(f"Operations lasting at least 2 ms ({name.replace('_', ' ')})  {len(values)} recorded, "
+                      f"longest {duration / 1000:.2f} ms at {(timestamp - start) / US:.3f} s")
+    return result
 
 
 def guest_scene_report(rows, start):
@@ -389,14 +457,20 @@ def diagnostics(captured, start, target=30):
         result.append(f"Vulkan timing queries  {returned} records, {returned - valid} invalid, {incomplete} incomplete batches")
     result.extend(gpu_report(captured, target))
     result.extend(render_pass_report(captured.get("render_passes", [])))
+    result.extend(replay_copy_report(captured.get("replay_copies", [])))
     result.extend(guest_scene_report(captured.get("guest_scenes", []), start))
     result.extend(index_scan_report(captured.get("index_scans", [])))
+    skips = captured.get("index_skips", [])
+    if skips:
+        skipped, indices, size = (sum(int(row[i]) for row in skips) for i in range(1, 4))
+        result.append(f"Guest index scans avoided  {skipped} draws, {indices} indices, {size / 2**20:.1f} MiB")
     loops = captured.get("render_loop", [])
     if loops:
         loop = max(loops, key=lambda row: sum(map(int, row[1:])))
         queue, sync, commands, display_ms = [int(value) / 1000 for value in loop[1:]]
         result.append(f"Longest render loop  {queue + sync + commands + display_ms:.2f} ms starting at {(int(loop[0]) - start) / US:.3f} s")
         result.append(f"Time in that loop  queue {queue:.2f} ms, sync {sync:.2f} ms, commands {commands:.2f} ms, display {display_ms:.2f} ms")
+    result.extend(stall_report(captured, start))
     renderer = captured.get("renderer_frames", [])
     if renderer:
         totals = [sum(int(row[i]) for row in renderer) for i in range(2, 7)]

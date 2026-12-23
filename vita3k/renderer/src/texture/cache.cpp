@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cpu/functions.h>
 #include <renderer/profile.h>
+#include <renderer/slow_operation.h>
 #include <renderer/texture_cache.h>
 
 #include <gxm/functions.h>
@@ -1030,6 +1031,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     const int64_t upload_start = measure_frame && upload ? perf_log::now_us() : 0;
     if (configure) {
+        const SlowOperation configure_time(measure_frame, "texture_config");
         bool need_configure = true;
 
         if (importing_texture)
@@ -1045,12 +1047,16 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         if (export_textures && !importing_texture)
             export_select(gxm_texture);
 
-        if (importing_texture)
-            import_upload_texture();
-        else
-            upload_texture(gxm_texture, mem);
+        {
+            const SlowOperation upload_time(measure_frame, "texture_upload");
+            if (importing_texture)
+                import_upload_texture();
+            else
+                upload_texture(gxm_texture, mem);
+        }
 
         if (!info->use_hash) {
+            const SlowOperation protect_time(measure_frame, "texture_protect");
             info->dirty = false;
             add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
                 if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
@@ -1061,7 +1067,10 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             });
         }
 
-        upload_done();
+        {
+            const SlowOperation finish_time(measure_frame, "texture_finish");
+            upload_done();
+        }
         if (export_textures && !importing_texture)
             export_done();
         if (importing_texture)

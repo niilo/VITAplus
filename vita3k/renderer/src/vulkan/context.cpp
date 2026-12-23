@@ -17,6 +17,7 @@
 
 #include <renderer/vulkan/types.h>
 
+#include <renderer/slow_operation.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
@@ -851,8 +852,10 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     // remember which part of the colour surface this scene's draws could have touched (for write-back bounds)
     state.surface_cache.note_scene_draw_rect(draw_rect_x0, draw_rect_y0, draw_rect_x1, draw_rect_y1);
     ColorSurfaceCacheInfo *surface_info = nullptr;
-    if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit)
+    if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit) {
+        const SlowOperation sync_time(scene_start_us != 0, "surface_sync");
         surface_info = state.surface_cache.perform_surface_sync();
+    }
 
     if (gpu_query_index >= 0) {
         auto &frame = state.frame();
@@ -891,7 +894,10 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     vk::SubmitInfo submit_info{};
     submit_info.setCommandBuffers(cmdbuffers_to_submit);
 
-    state.general_queue.submit(submit_info, fence);
+    {
+        const SlowOperation submit_time(scene_start_us != 0, "queue_submit");
+        state.general_queue.submit(submit_info, fence);
+    }
     state.frame().gpu_segments_submitted = static_cast<uint32_t>(state.frame().gpu_segments.size());
     cmdbuffers_to_submit.clear();
     state.frame().rendered_fences.push_back(fence);
@@ -992,6 +998,7 @@ void VKContext::vertex_ring_make_room(const uint32_t size) {
         if (ring.position_after(size) - unsubmitted_start <= ring.get_capacity()) {
             while (!vertex_ring_marks.empty() && ring.position_after(size) - vertex_ring_free > ring.get_capacity()) {
                 const VertexRingMark mark = vertex_ring_marks.front();
+                const SlowOperation wait_time(scene_start_us != 0, "vertex_wait");
                 if (state.device.waitForFences(mark.fence, VK_TRUE, 5'000'000'000ULL) != vk::Result::eSuccess) {
                     // better to risk overwriting a copy than to hang the renderer
                     LOG_ERROR("The fence of frame {} did not signal within 5 s, the scenes in flight are no longer protected in the vertex ring", mark.frame);
@@ -1367,7 +1374,7 @@ void VKContext::macrotile_replay_pass(const uint32_t pass) {
     last_macroblock_x = r.pass_x;
     last_macroblock_y = r.pass_y;
     ignore_macroblock = false;
-    state.surface_cache.reset_current_target_casts();
+    state.surface_cache.reset_current_target_casts(pass == 0);
 
     sync_clipping(*this);
     render_cmd.setViewport(0, viewport);
@@ -1530,6 +1537,10 @@ void new_frame(VKContext &context) {
                         segment.width, segment.height, counts.passes, counts.feedback_barriers, counts.ordered_fetches,
                         counts.count(PassBreak::TargetCopy), counts.count(PassBreak::OtherCopy), counts.count(PassBreak::Macroblock),
                         counts.count(PassBreak::Replay), counts.count(PassBreak::Interlock), counts.count(PassBreak::Other), counts.repack_draws));
+                if (counts.replay_live_copies || counts.replay_snapshot_copies || counts.replay_reuses)
+                    perf_log::write("replay_copies", "steady_us,frame,width,height,live,snapshot,reused",
+                        fmt::format("{},{},{},{},{},{},{}", segment.start_us, frame.gpu_frame_timestamp, segment.width, segment.height,
+                            counts.replay_live_copies, counts.replay_snapshot_copies, counts.replay_reuses));
             }
         }
         const bool complete = measured == frame.gpu_segments.size() && frame.gpu_segments_skipped == 0;
