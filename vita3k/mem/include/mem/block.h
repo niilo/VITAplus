@@ -86,6 +86,6 @@ public:
     }
 
 private:
-    Address addr;
+    Address addr = 0;
     Deleter deleter;
 };

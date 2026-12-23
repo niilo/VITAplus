@@ -34,8 +34,24 @@ namespace perf_log {
 namespace {
 
 struct Channel {
+    fs::path path;
+    std::string header;
     std::ofstream file;
     std::vector<std::string> pending;
+    std::vector<std::string> batch;
+
+    void flush() {
+        if (!file.is_open() && file.good()) {
+            file.open(path.native(), std::ios::out | std::ios::trunc);
+            if (!file)
+                LOG_ERROR("Could not open {}", path.generic_string());
+            file << header << '\n';
+        }
+        for (const auto &line : batch)
+            file << line << '\n';
+        batch.clear();
+        file.flush();
+    }
 };
 
 struct State {
@@ -50,21 +66,26 @@ struct State {
         stop();
     }
 
-    // Called with `mutex` held.
-    void flush_locked() {
-        for (auto &[name, channel] : channels) {
-            for (const auto &line : channel.pending)
-                channel.file << line << '\n';
-            channel.pending.clear();
-            channel.file.flush();
-        }
-    }
-
     void run() {
+        std::vector<Channel *> ready;
         std::unique_lock lock(mutex);
-        while (!stopping) {
-            wake.wait_for(lock, std::chrono::seconds(1));
-            flush_locked();
+        for (;;) {
+            wake.wait_for(lock, std::chrono::seconds(1), [this] { return stopping; });
+            const bool last_batch = stopping;
+            ready.clear();
+            for (auto &[name, channel] : channels) {
+                if (!channel.pending.empty()) {
+                    channel.batch.swap(channel.pending);
+                    ready.push_back(&channel);
+                }
+            }
+            // Map insertions preserve these pointers. stop() joins us before clearing the map.
+            lock.unlock();
+            for (auto *channel : ready)
+                channel->flush();
+            if (last_batch)
+                return;
+            lock.lock();
         }
     }
 
@@ -77,7 +98,6 @@ struct State {
         if (writer.joinable())
             writer.join();
         std::lock_guard lock(mutex);
-        flush_locked();
         channels.clear();
     }
 };
@@ -138,11 +158,8 @@ void write(std::string_view channel, std::string_view header, std::string line) 
     auto it = s.channels.find(channel);
     if (it == s.channels.end()) {
         it = s.channels.emplace(std::string(channel), Channel{}).first;
-        const fs::path path = s.dir / (std::string(channel) + ".csv");
-        it->second.file.open(path.native(), std::ios::out | std::ios::trunc);
-        if (!it->second.file)
-            LOG_ERROR("Could not open {}", path.generic_string());
-        it->second.file << header << '\n';
+        it->second.path = s.dir / (std::string(channel) + ".csv");
+        it->second.header = header;
     }
     it->second.pending.push_back(std::move(line));
 }

@@ -141,8 +141,10 @@ bool init(MemState &state, const bool use_page_table) {
     g_emulate_refused_jit_access.store(use_page_table, std::memory_order_relaxed);
     if (use_page_table) {
         state.page_table = PageTable(new PagePtr[TOTAL_MEM_SIZE / KiB(4)]);
-        // we use an absolute offset (it is faster), so each entry is the same
         std::fill_n(state.page_table.get(), TOTAL_MEM_SIZE / KiB(4), state.memory.get());
+        // A non-null base lets Dynarmic emit a direct load even for address 3.
+        // Route the entire protected host page through MemoryRead/MemoryWrite.
+        std::fill_n(state.page_table.get(), state.host_page_size / STANDARD_PAGE_SIZE, nullptr);
     }
 
     return true;
@@ -161,7 +163,7 @@ static void delete_memory(uint8_t *memory) {
 
 bool is_valid_addr(const MemState &state, Address addr) {
     const uint32_t page_num = addr / STANDARD_PAGE_SIZE;
-    return addr && state.allocator.free_slot_count(page_num, page_num + 1) == 0;
+    return state.host_page_size && addr >= state.host_page_size && state.allocator.free_slot_count(page_num, page_num + 1) == 0;
 }
 
 // re-check under the allocator's writer lock
@@ -173,7 +175,7 @@ bool is_valid_addr_synced(MemState &state, Address addr) {
 }
 
 bool is_valid_addr_range(const MemState &state, Address start, Address end) {
-    if (end < start)
+    if (!state.host_page_size || start < state.host_page_size || end < start)
         return false;
     const uint32_t start_page = start / STANDARD_PAGE_SIZE;
     const uint32_t end_page = static_cast<uint32_t>((static_cast<uint64_t>(end) + STANDARD_PAGE_SIZE - 1) / STANDARD_PAGE_SIZE);
@@ -181,7 +183,7 @@ bool is_valid_addr_range(const MemState &state, Address start, Address end) {
 }
 
 static inline uint8_t *debug_host_ptr(const MemState &state, Address addr) {
-    return state.use_page_table ? (state.page_table[addr / 4096u] + addr) : (&state.memory[addr]);
+    return state.use_page_table ? (state.page_base(addr) + addr) : (&state.memory[addr]);
 }
 
 static void debug_copy_by_page(const MemState &state, Address addr, uint8_t *dst, const uint8_t *src, uint32_t size, bool to_guest) {
@@ -440,6 +442,11 @@ static void release_external_shadow_pages(uint8_t *target, size_t size, size_t h
 }
 
 static void apply_host_protect_paged(MemState &state, Address addr, uint32_t size, const MemPerm perm) {
+    if (addr < state.host_page_size) {
+        const auto skip = std::min(size, state.host_page_size - addr);
+        addr += skip;
+        size -= skip;
+    }
     if (size == 0)
         return;
     if (!state.use_page_table) {
@@ -487,7 +494,7 @@ void set_fault_guest_registers_provider(bool (*provider)(uint32_t regs[16])) {
 }
 
 static inline uint8_t *guest_host_ptr(const MemState &mem, Address addr) {
-    return mem.use_page_table ? mem.page_table[addr / KiB(4)] + addr : mem.memory.get() + addr;
+    return mem.use_page_table ? mem.page_base(addr) + addr : mem.memory.get() + addr;
 }
 
 static inline bool guest_range_contiguous(const MemState &mem, Address addr, uint32_t size) {
@@ -646,7 +653,7 @@ static void log_fault_registers(MemState &state) {
         std::string map;
         for (int i = -32; i <= 32; i++)
             map += page_state(page_addr + i * static_cast<int64_t>(STANDARD_PAGE_SIZE));
-        const bool mapped = state.use_page_table && state.page_table[address / KiB(4)] != state.memory.get();
+        const bool mapped = state.use_page_table && state.page_base(address) != state.memory.get();
         const Address start = (address & ~3u) - 0x40;
         LOG_CRITICAL("[FAULTREGS] #{} guest 0x{:08X} in {}: its page {} ({}); pages -32..+32 ('0' all zero, '.' data, ' ' none): [{}]; words from 0x{:08X}:{}",
             dump, address, regs, map[32] == '0' ? "reads all zero" : (map[32] == '.' ? "has data" : "is unreadable"), mapped ? "GPU-mapped buffer" : "guest arena",
@@ -695,7 +702,7 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
         vaddr = static_cast<Address>(fault_addr - memory_addr);
     }
 
-    if (!is_valid_addr(state, vaddr)) {
+    if (vaddr >= state.host_page_size && !is_valid_addr(state, vaddr)) {
         static std::atomic<uint32_t> invalid_count{ 0 };
         if (invalid_count.fetch_add(1, std::memory_order_relaxed) < 8)
             LOG_CRITICAL("Refused {} to INVALID guest address 0x{:X} (host 0x{:X}){}", write ? "write" : "read", vaddr, fault_addr,
@@ -709,7 +716,7 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
     }
 
     // never allow accesses to the null guard page - letting them through silently corrupts low memory
-    if (vaddr < 0x1000) {
+    if (vaddr < state.host_page_size) {
         static std::atomic<uint32_t> null_count{ 0 };
         if (null_count.fetch_add(1, std::memory_order_relaxed) < 8)
             LOG_CRITICAL("Refused {} to the NULL guard page (guest 0x{:X}){}", write ? "write" : "read", vaddr,
@@ -884,7 +891,7 @@ static void protect_host_pages_inside(uint8_t *target, size_t size, const MemPer
 
 void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *addr_ptr) {
     assert((size & 4095) == 0);
-    if (!mem.use_page_table)
+    if (!mem.use_page_table || addr < mem.host_page_size || static_cast<uint64_t>(addr) + size > TOTAL_MEM_SIZE)
         return;
 
     uint64_t addr_value = std::bit_cast<uint64_t>(addr_ptr);
@@ -1086,11 +1093,14 @@ void unpin_from_arena(MemState &mem, Address addr) {
     }
 }
 
+static Address alloc_locked(MemState &state, uint32_t size, const char *name, Address start_addr) {
+    const uint32_t page_count = align(size, STANDARD_PAGE_SIZE) / STANDARD_PAGE_SIZE;
+    return alloc_inner(state, start_addr / STANDARD_PAGE_SIZE, page_count, name, false);
+}
+
 Address alloc(MemState &state, uint32_t size, const char *name, Address start_addr) {
     const std::lock_guard<std::mutex> lock(state.generation_mutex);
-    const uint32_t page_count = align(size, STANDARD_PAGE_SIZE) / STANDARD_PAGE_SIZE;
-    const Address addr = alloc_inner(state, start_addr / STANDARD_PAGE_SIZE, page_count, name, false);
-    return addr;
+    return alloc_locked(state, size, name, start_addr);
 }
 
 Address alloc_at(MemState &state, Address address, uint32_t size, const char *name) {
@@ -1108,20 +1118,16 @@ Address try_alloc_at(MemState &state, Address address, uint32_t size, const char
     return addr ? address : 0;
 }
 
-Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr) {
-    const Address address = alloc(mem, size, name, start_addr);
-    return Block(address, [&mem](Address stack) {
-        free(mem, stack);
-    });
-}
-
-void free(MemState &state, Address address) {
-    const std::lock_guard<std::mutex> lock(state.generation_mutex);
+static void free_locked(MemState &state, Address address) {
     const uint32_t page_num = address / STANDARD_PAGE_SIZE;
     assert(page_num >= 0);
 
     if (state.alloc_table == nullptr) {
         LOG_CRITICAL("Freeing unallocated alloc_table");
+        return;
+    }
+    if (address < state.host_page_size) {
+        LOG_CRITICAL("Refused to free the null guard page at 0x{:X}", address);
         return;
     }
 
@@ -1143,6 +1149,25 @@ void free(MemState &state, Address address) {
     const Address region_end = region_start + page.size * STANDARD_PAGE_SIZE;
 
     decommit_free_host_pages(state, region_start, region_end);
+}
+
+void free(MemState &state, Address address) {
+    const std::lock_guard<std::mutex> lock(state.generation_mutex);
+    free_locked(state, address);
+}
+
+Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr) {
+    const std::lock_guard<std::mutex> lock(mem.generation_mutex);
+    const Address address = alloc_locked(mem, size, name, start_addr);
+    if (!address)
+        return {};
+    return Block(address, [&mem, generation = mem.arena_generation](Address addr) {
+        const std::lock_guard<std::mutex> guard(mem.generation_mutex);
+        // Teardown releases every allocation at once. The next session can
+        // reuse this address before the last owner of the old block exits.
+        if (generation == mem.arena_generation)
+            free_locked(mem, addr);
+    });
 }
 
 uint32_t mem_available(MemState &state) {
@@ -1177,6 +1202,7 @@ void unprotect_external_mappings(MemState &mem) {
 
 void deinit_mem(MemState &state) {
     const std::lock_guard<std::mutex> gen_lock(state.generation_mutex);
+    ++state.arena_generation;
 
     {
         const std::lock_guard<std::mutex> prot_lock(state.protect_mutex);
@@ -1189,6 +1215,7 @@ void deinit_mem(MemState &state) {
     state.page_name_map.clear();
     state.page_table.reset();
     state.external_mapping.clear();
+    state.arena_pins.clear();
     state.use_page_table = false;
     state.host_page_size = 0;
 }

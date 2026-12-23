@@ -121,6 +121,15 @@ public:
     // Scene the renderer is currently replaying
     uint64_t current_scene = 0;
     uint64_t current_frame = 0;
+    struct FrameStats {
+        uint32_t lookups = 0;
+        uint32_t misses = 0;
+        uint32_t evictions = 0;
+        uint32_t uploads = 0;
+        uint64_t source_bytes = 0;
+        int64_t upload_us = 0;
+    } frame_stats;
+    bool measure_frame = false;
     YUVConversionCache yuv_conversion_cache;
     // use a separate sampler cache
     bool use_sampler_cache = false;

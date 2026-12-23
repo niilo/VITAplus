@@ -44,6 +44,7 @@ public:
     vk::SurfaceCapabilitiesKHR surface_capabilities;
     vk::SurfaceFormatKHR surface_format;
     vk::PresentModeKHR present_mode{};
+    bool supports_display_timing = false;
     vk::Extent2D extent;
     uint32_t swapchain_size{};
     std::vector<vk::Image> swapchain_images;
@@ -110,6 +111,11 @@ public:
     void set_filter(const std::string_view &filter);
 
 private:
+    uint32_t present_id = 0;
+    int64_t acquire_us = 0;
+    int64_t image_wait_us = 0;
+    void log_display_times();
+
     void create_render_pass();
     void create_layout_sync();
     void create_swapchain();

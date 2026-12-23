@@ -1397,6 +1397,9 @@ vk::ImageView VKContext::macrotile_pre_scene_view(const vk::Format format, const
 }
 
 void new_frame(VKContext &context) {
+    const bool measure = perf_log::enabled();
+    const auto boundary_us = measure ? perf_log::now_us() : 0;
+    int64_t fence_wait_us = 0;
     if (context.state.features.enable_memory_mapping) {
         FrameDoneRequest request = { context.frame_timestamp, &context };
         context.state.request_queue.push(request);
@@ -1413,6 +1416,7 @@ void new_frame(VKContext &context) {
     // wait on all fences still present to make sure
     if (!frame.rendered_fences.empty()) {
         // wait for the fences, then reset them
+        const auto wait_start = measure ? perf_log::now_us() : 0;
 
         if (context.state.features.enable_memory_mapping) {
             // this will underflow for the first MAX_FRAMES_RENDERING frames
@@ -1432,6 +1436,9 @@ void new_frame(VKContext &context) {
                 return;
             }
         }
+
+        if (measure)
+            fence_wait_us = perf_log::now_us() - wait_start;
 
         // the frame waited for above is done with its part of the vertex ring and its fences are about to be reset
         while (!context.vertex_ring_marks.empty() && context.vertex_ring_marks.front().frame + MAX_FRAMES_RENDERING <= context.frame_timestamp) {
@@ -1509,7 +1516,17 @@ void new_frame(VKContext &context) {
     context.last_frag_texture_count = ~0;
 
     frame.frame_timestamp = context.frame_timestamp;
-    context.state.texture_cache.current_frame++;
+    auto &cache = context.state.texture_cache;
+    if (measure && cache.measure_frame) {
+        const auto &stats = cache.frame_stats;
+        // Cache activity belongs to the completed frame. The wait recycles an older frame's resources.
+        perf_log::write("renderer_frames", "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
+            fmt::format("{},{},{},{},{},{},{},{},{},{}", boundary_us, context.frame_timestamp - 1, stats.lookups, stats.misses,
+                stats.evictions, stats.uploads, stats.source_bytes, stats.upload_us, fence_wait_us, perf_log::now_us() - boundary_us));
+    }
+    cache.frame_stats = {};
+    cache.measure_frame = measure;
+    cache.current_frame++;
 }
 
 void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {

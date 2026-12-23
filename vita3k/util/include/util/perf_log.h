@@ -25,8 +25,8 @@
 
 // Performance log for measurements on a device (setting "perf-log").
 // Each channel is one CSV file in the perf folder. Lines are kept in memory and
-// a background thread writes them once per second. The thread holds the lock
-// while it writes, so a caller can wait for the disk while a flush runs.
+// a background thread writes them once per second. Producers can queue new
+// lines while the writer is doing file I/O.
 namespace perf_log {
 
 // Truncate the CSV files in `dir` and start to accept lines.

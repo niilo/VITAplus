@@ -27,6 +27,7 @@
 #include <mem/ptr.h>
 #include <util/align.h>
 #include <util/log.h>
+#include <util/perf_log.h>
 
 #include <algorithm>
 #include <cstring>
@@ -868,6 +869,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     if (paletted)
         texture_repr[3] = (texture_repr[3] & ~0x03FFFFFFu) | (static_cast<uint32_t>(palette_hash) & 0x03FFFFFFu);
     auto gxm_it = texture_lookup.find(texture_repr);
+    if (measure_frame)
+        ++frame_stats.lookups;
     if (gxm_it != texture_lookup.end())
         // we found the texture in the cache
         cached_gxm_texture_index = gxm_it->second->index;
@@ -877,6 +880,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     TextureCacheInfo *info;
     if (cached_gxm_texture_index == -1) {
+        if (measure_frame)
+            ++frame_stats.misses;
         // Texture not found in cache.
         // track the WHOLE mip chain, not just the first level
         uint32_t texture_size = gxm::texture_size(gxm_texture);
@@ -927,6 +932,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             forget_content(*info);
             if (info->texture_size > 0) {
                 // Cache is full.
+                if (measure_frame)
+                    ++frame_stats.evictions;
                 LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
                 erase_key(*info);
             }
@@ -1014,6 +1021,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
 
     select(index, gxm_texture);
 
+    const int64_t upload_start = measure_frame && upload ? perf_log::now_us() : 0;
     if (configure) {
         bool need_configure = true;
 
@@ -1051,6 +1059,12 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             export_done();
         if (importing_texture)
             import_done();
+
+        if (measure_frame) {
+            ++frame_stats.uploads;
+            frame_stats.source_bytes += info->texture_size;
+            frame_stats.upload_us += perf_log::now_us() - upload_start;
+        }
 
         if (info->use_hash && !import_textures && !export_textures)
             remember_content(*info);

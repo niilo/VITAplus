@@ -408,6 +408,17 @@ public:
     }
 
     template <typename T>
+    bool invalid_access(Dynarmic::A32::VAddr addr, const char *what) {
+        if (!is_valid_addr(*parent->mem, addr) && confirm_invalid_access(addr, what))
+            return true;
+        if (!straddles_page<T>(addr))
+            return false;
+        // Check both pages before copying either part. A wrapped end falls in the guard page.
+        const auto last = static_cast<Address>(addr + sizeof(T) - 1);
+        return !is_valid_addr(*parent->mem, last) && confirm_invalid_access(last, what);
+    }
+
+    template <typename T>
     T read_straddling(Dynarmic::A32::VAddr addr) {
         MemState &mem = *parent->mem;
         const uint32_t first = 0x1000u - (addr & 0xFFFu);
@@ -431,9 +442,7 @@ public:
     T MemoryRead(Dynarmic::A32::VAddr addr) {
         cpu->maybe_exclusive = true;
         Ptr<T> ptr{ addr };
-        if (!ptr || !ptr.valid(*parent->mem) || ptr.address() < parent->mem->host_page_size) {
-            if (!confirm_invalid_access(addr, "read"))
-                return *ptr.get(*parent->mem);
+        if (invalid_access<T>(addr, "read")) {
             if (should_log_invalid_access()) {
                 LOG_ERROR("Invalid read of uint{}_t at address: 0x{:x}\n{}", sizeof(T) * 8, addr, this->cpu->save_context().description());
 
@@ -447,7 +456,7 @@ public:
         }
 
         if constexpr (sizeof(T) > 1) {
-            if (straddles_page<T>(addr) && Ptr<uint8_t>(static_cast<Address>(addr + sizeof(T) - 1)).valid(*parent->mem)) {
+            if (straddles_page<T>(addr)) {
                 return read_straddling<T>(addr);
             }
         }
@@ -478,11 +487,7 @@ public:
     template <typename T>
     void MemoryWrite(Dynarmic::A32::VAddr addr, T value) {
         Ptr<T> ptr{ addr };
-        if (!ptr || !ptr.valid(*parent->mem) || ptr.address() < parent->mem->host_page_size) {
-            if (!confirm_invalid_access(addr, "write")) {
-                *ptr.get(*parent->mem) = value;
-                return;
-            }
+        if (invalid_access<T>(addr, "write")) {
             if (should_log_invalid_access()) {
                 LOG_ERROR("Invalid write of uint{}_t at addr: 0x{:x}, val = 0x{:x}\n{}", sizeof(T) * 8, addr, value, this->cpu->save_context().description());
 
@@ -496,7 +501,7 @@ public:
         }
 
         if constexpr (sizeof(T) > 1) {
-            if (straddles_page<T>(addr) && Ptr<uint8_t>(static_cast<Address>(addr + sizeof(T) - 1)).valid(*parent->mem)) {
+            if (straddles_page<T>(addr)) {
                 write_straddling<T>(addr, value);
                 return;
             }
@@ -527,8 +532,7 @@ public:
     template <typename T>
     bool MemoryWriteExclusive(Dynarmic::A32::VAddr addr, T value, T expected) {
         cpu->maybe_exclusive = false;
-        Ptr<T> ptr{ addr };
-        if (!ptr || !ptr.valid(*parent->mem) || ptr.address() < parent->mem->host_page_size) {
+        if (straddles_page<T>(addr) || invalid_access<T>(addr, "exclusive write")) {
             if (should_log_invalid_access()) {
                 LOG_ERROR("Invalid exclusive write of uint{}_t at addr: 0x{:x}, val = 0x{:x}, expected = 0x{:x}\n{}", sizeof(T) * 8, addr, value, expected, this->cpu->save_context().description());
 

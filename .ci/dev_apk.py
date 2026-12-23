@@ -1,12 +1,31 @@
-"""Check the identity needed to update the existing VITAdev app."""
+"""Check Android package identity and built-in Vulkan shaders."""
 
+from pathlib import Path
 import re
+import zipfile
 
 PACKAGE = "org.vita3k.emulator.debug"
 # DEV_KEYSTORE matches the installed VITAdev app, confirmed on 2026-10-22.
 CERTIFICATE_SHA256 = "c6520e3f27f5d1c54469c86111e693d938f04cb1209bb30e8c51c420117155b8"
 RELEASE_CERTIFICATE_SHA256 = "04c7cfc63ab68d91d23a34108516066b737c87e5528f7bff621afa3fea38522a"
 RELEASE_PACKAGE = "org.vita3k.emulator"
+
+
+def verify_builtin_shaders(archive, folder=Path(__file__).resolve().parents[1] / "vita3k/shaders-builtin/vulkan"):
+    # Start with the sources so a missing binary in the checkout also fails verification.
+    sources = [path for path in folder.iterdir() if path.suffix in {".comp", ".frag", ".vert"}]
+    if not sources:
+        raise ValueError("No built-in Vulkan shader sources found")
+    for source in sources:
+        binary = source.with_name(source.name + ".spv")
+        if not binary.is_file():
+            raise ValueError(f"Missing compiled Vulkan shader {binary.name}")
+        data = binary.read_bytes()
+        if len(data) < 20 or len(data) % 4 or data[:4] != b"\x03\x02\x23\x07":
+            raise ValueError(f"Invalid SPIR-V header or length in {binary.name}")
+        asset = "assets/shaders-builtin/vulkan/" + binary.name
+        if asset not in archive.namelist() or archive.read(asset) != data:
+            raise ValueError(f"Missing or changed Vulkan shader in APK {binary.name}")
 
 
 def apk_identity(badging, certificates):
@@ -61,7 +80,6 @@ def verify_isolated_identity(identity, previous=None):
 if __name__ == "__main__":
     import argparse
     import os
-    from pathlib import Path
     import subprocess
 
     parser = argparse.ArgumentParser(description="Verify a development or stable Android artifact")
@@ -77,4 +95,6 @@ if __name__ == "__main__":
         verify_dev_identity(identity)
     else:
         verify_release_identity(identity)
+    with zipfile.ZipFile(arguments.apk) as archive:
+        verify_builtin_shaders(archive)
     print(f"Verified {identity['package_id']}, version code {identity['version_code']}, certificate SHA-256 {identity['certificate_sha256']}")

@@ -20,9 +20,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -125,6 +127,21 @@ TEST(PerfLog, StopFlushesWhatIsLeft) {
     ASSERT_EQ(lines.size(), 100);
     EXPECT_EQ(lines.front(), "0,PCSA00029");
     EXPECT_EQ(lines.back(), "99,PCSA00029");
+}
+
+TEST(PerfLog, BackgroundFlushAndStopPreserveOrderAcrossBatches) {
+    const TempDir dir("batches");
+    perf_log::start(dir.path);
+    perf_log::write("frames", "steady_us,title_id", "1,PCSA00107");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (dir.lines("frames").empty() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(dir.lines("frames").size(), 1);
+    perf_log::write("frames", "steady_us,title_id", "2,PCSA00107");
+    perf_log::write("display", "steady_us,present_id", "3,1");
+    finish(dir);
+    EXPECT_EQ(dir.lines("frames"), (std::vector<std::string>{ "1,PCSA00107", "2,PCSA00107" }));
+    EXPECT_EQ(dir.lines("display"), (std::vector<std::string>{ "3,1" }));
 }
 
 // stop() when the log was never on must not build the State object, because

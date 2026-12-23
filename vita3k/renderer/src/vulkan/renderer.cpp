@@ -725,7 +725,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_external_memory = false;
         bool support_shader_interlock = false;
         bool support_float_controls = false;
-        const std::map<std::string_view, bool *> optional_extensions = {
+        std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
             { vk::KHRDedicatedAllocationExtensionName, &support_dedicated_allocations },
@@ -764,6 +764,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, &support_unix_fd_import },
 #endif
         };
+
+#ifdef __ANDROID__
+        if (config.perf_log)
+            optional_extensions.emplace(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, &screen_renderer.supports_display_timing);
+#endif
 
         std::string available_extensions;
         uint32_t available_extension_count = 0;

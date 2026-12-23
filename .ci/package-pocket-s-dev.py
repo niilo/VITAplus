@@ -14,7 +14,7 @@ import zipfile
 
 from experiment import load as load_experiment
 
-from dev_apk import PACKAGE, RELEASE_PACKAGE, ISOLATED_PACKAGE, apk_identity, verify_dev_identity, verify_isolated_identity, verify_release_identity
+from dev_apk import PACKAGE, RELEASE_PACKAGE, ISOLATED_PACKAGE, apk_identity, verify_builtin_shaders, verify_dev_identity, verify_isolated_identity, verify_release_identity
 
 
 def run(*args):
@@ -95,6 +95,7 @@ def main():
 
     assets_checked = 0
     with zipfile.ZipFile(apk) as archive:
+        verify_builtin_shaders(archive)
         names = set(archive.namelist())
         if any(name.startswith("lib/") and name.endswith(".so") and not name.startswith("lib/arm64-v8a/") for name in names):
             raise RuntimeError("Unexpected native ABI in APK")
