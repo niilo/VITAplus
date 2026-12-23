@@ -1203,33 +1203,29 @@ AttributeFetch attribute_fetch(const SceGxmVertexAttribute &attribute, shader::u
 }
 } // namespace
 
-vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(const ProgramBinding &vertex_program) {
-    // pointer to these objects are returned (so it needs to be static)
-    // and each thread needs one (hence the thread_local)
-    static thread_local std::vector<vk::VertexInputBindingDescription> binding_descr;
-    static thread_local std::vector<vk::VertexInputAttributeDescription> attr_descr;
-    binding_descr.clear();
-    attr_descr.clear();
-
-    // Vertex attributes.
-    VertexProgram *vkvert = vertex_program.vertex_program.get();
-
+std::shared_ptr<const VertexInputLayout> PipelineCache::create_vertex_input(const ProgramBinding &vertex_program) const {
+    auto input = std::make_shared<VertexInputLayout>();
+    const VertexProgram *vkvert = vertex_program.vertex_program.get();
+    const auto active = [&](const SceGxmVertexAttribute &attribute) {
+        return attribute.streamIndex < SCE_GXM_MAX_VERTEX_STREAMS && attribute.streamIndex < vertex_program.streams.size()
+            && vkvert->attribute_infos.contains(attribute.regIndex);
+    };
     uint32_t used_streams = 0;
-    for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
-        if (vkvert->attribute_infos.contains(attribute.regIndex))
-            used_streams |= (1 << attribute.streamIndex);
+    for (const auto &attribute : vertex_program.attributes) {
+        if (active(attribute))
+            used_streams |= 1u << attribute.streamIndex;
     }
-    std::array<VertexStreamLayout, SCE_GXM_MAX_VERTEX_STREAMS> layouts;
-    for (uint32_t stream_index = 0; stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
-        if (used_streams & (1 << stream_index))
-            layouts[stream_index] = vertex_stream_layout(vertex_program, stream_index);
-    }
+    // Preserve sparse stream indices. The draw binds through the highest active stream.
+    auto &layouts = input->streams;
+    layouts.resize(std::bit_width(used_streams));
+    for (uint32_t i = 0; i < layouts.size(); ++i)
+        layouts[i] = vertex_stream_layout(vertex_program, i);
 
     const bool attribute_bindings = needs_attribute_bindings(vertex_program);
     const auto add_binding = [&](uint32_t binding, uint32_t stream_index) {
         const SceGxmVertexStream &stream = vertex_program.streams[stream_index];
         const bool is_instanced = gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource));
-        binding_descr.push_back(vk::VertexInputBindingDescription{
+        input->bindings.push_back(vk::VertexInputBindingDescription{
             .binding = binding,
             .stride = layouts[stream_index].stride,
             .inputRate = is_instanced ? vk::VertexInputRate::eInstance : vk::VertexInputRate::eVertex });
@@ -1237,7 +1233,7 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 
     for (size_t a = 0; a < vertex_program.attributes.size(); a++) {
         const SceGxmVertexAttribute &attribute = vertex_program.attributes[a];
-        if (!vkvert->attribute_infos.contains(attribute.regIndex))
+        if (!active(attribute))
             continue;
 
         const shader::usse::AttributeInformation &info = vkvert->attribute_infos.at(attribute.regIndex);
@@ -1245,13 +1241,15 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 
         uint32_t binding = attribute.streamIndex;
         if (attribute_bindings) {
-            binding = static_cast<uint32_t>(binding_descr.size());
+            binding = static_cast<uint32_t>(input->bindings.size());
             add_binding(binding, attribute.streamIndex);
         }
 
         const uint32_t offset = a < VertexStreamLayout::MAX_ATTRIBUTES ? layouts[attribute.streamIndex].offsets[a] : attribute.offset;
+        if (attribute_bindings)
+            input->attribute_bindings.push_back({ attribute.streamIndex, offset });
         for (uint32_t i = 0; i < fetch.array_size; i++) {
-            attr_descr.push_back(vk::VertexInputAttributeDescription{
+            input->attributes.push_back(vk::VertexInputAttributeDescription{
                 .location = info.location + i,
                 .binding = binding,
                 .format = fetch.format,
@@ -1266,10 +1264,7 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
         }
     }
 
-    vk::PipelineVertexInputStateCreateInfo vertex_input{};
-    vertex_input.setVertexBindingDescriptions(binding_descr);
-    vertex_input.setVertexAttributeDescriptions(attr_descr);
-    return vertex_input;
+    return input;
 }
 
 bool PipelineCache::needs_attribute_bindings(const ProgramBinding &vertex_program) const {
@@ -1401,8 +1396,10 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding.fragment_program.get());
 
-    // the vertex input state must be computed before shader are retrieved in case symbols are stripped
-    const vk::PipelineVertexInputStateCreateInfo vertex_input = get_vertex_input_state(vertex_program_binding);
+    const auto &layout = *vertex_program_binding.vertex_input;
+    vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.setVertexBindingDescriptions(layout.bindings);
+    vertex_input.setVertexAttributeDescriptions(layout.attributes);
 
     const bool use_shader_interlock = state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
     const bool with_raw_attachment = state.features.preserve_f16_nan_as_u16 && !use_shader_interlock && record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16 && has_color_surface_data;

@@ -381,6 +381,11 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     return true;
 }
 
+void prepare_vertex_input(State &state, ProgramBinding &binding) {
+    if (state.current_backend == Backend::Vulkan)
+        binding.vertex_input = static_cast<vulkan::VKState &>(state).pipeline_cache.create_vertex_input(binding);
+}
+
 void warm_pipeline(State &state, const std::shared_ptr<ProgramBinding> &vertex, const std::shared_ptr<ProgramBinding> &fragment) {
     if (state.current_backend == Backend::Vulkan)
         dynamic_cast<vulkan::VKState &>(state).pipeline_cache.warm_program_pair(vertex, fragment);

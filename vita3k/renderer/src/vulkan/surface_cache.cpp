@@ -314,7 +314,7 @@ void VKSurfaceCache::record_pending_cast(PendingCast &cast, VKContext &context) 
     }
 
     if (context.in_renderpass)
-        context.stop_render_pass();
+        context.stop_render_pass(own_target ? PassBreak::TargetCopy : PassBreak::OtherCopy);
 
     vk::ImageMemoryBarrier store_visible{
         .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
@@ -616,6 +616,7 @@ void VKSurfaceCache::cleanup() {
     cube_textures.clear();
 
     color_address_lookup.clear();
+    color_texture_index.rebuild(color_address_lookup);
     depth_address_lookup.clear();
     stencil_address_lookup.clear();
     cpu_surfaces_changed.clear();
@@ -892,8 +893,6 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         info_added.rendered_h = static_cast<uint16_t>(std::min<uint32_t>(original_height, rt_h));
     }
 
-    color_address_lookup[address] = &info_added;
-
     info_added.width = width;
     info_added.height = height;
     info_added.original_width = original_width;
@@ -903,6 +902,10 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     info_added.total_bytes = total_surface_size;
     info_added.format = base_format;
     info_added.tiling = tiling;
+    // Both eviction paths above finish here. Rebuild only after the new
+    // surface has its final address, stride and size.
+    color_address_lookup[address] = &info_added;
+    color_texture_index.rebuild(color_address_lookup);
     // only remember the swizzle here, it will be useful if we get to present or sample from this image with a different swizzle
     info_added.swizzle = color::translate_swizzle(color->colorFormat);
 
@@ -1034,26 +1037,13 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
         total_surface_size = stride_bytes * (original_height - 1) + original_width * gxm::bits_per_pixel(base_format) / 8;
     }
 
-    // Walk backward through surfaces to find one that overlaps AND matches stride/tiling.
-    // Multiple surfaces can overlap the same address; pick the one with the right layout.
-    auto ite = color_address_lookup.upper_bound(address);
-    bool found = false;
-    while (ite != color_address_lookup.begin()) {
-        --ite;
-        if ((ite->first + ite->second->total_bytes) > address
-            && ite->second->tiling == tiling
-            && ite->second->stride_bytes == stride_bytes) {
-            found = true;
-            break;
-        }
-    }
-
-    if (!found)
+    const auto *match = color_texture_index.find(address, tiling, stride_bytes);
+    if (!match)
         return std::nullopt;
 
-    if (*ite->second->dirty && ite->second->last_frame_rendered + 2 <= reinterpret_cast<VKContext *>(state.context)->frame_timestamp) {
+    ColorSurfaceCacheInfo &info = *match->surface;
+    if (*info.dirty && info.last_frame_rendered + 2 <= reinterpret_cast<VKContext *>(state.context)->frame_timestamp)
         return std::nullopt;
-    }
 
     const vk::ComponentMapping swizzle = texture::translate_swizzle(gxm::get_format(texture));
     vk::Format vk_format = color::translate_surface_format(base_format);
@@ -1067,17 +1057,15 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
         }
     }
 
-    ColorSurfaceCacheInfo &info = *ite->second;
-
     if ((base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8 || info.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8)
         && base_format != info.format) {
         return std::nullopt;
     }
 
     // Check if we can use this surface
-    bool addr_in_range_of_cache = ((address + total_surface_size) <= (ite->first + info.total_bytes + 4));
+    const bool addr_in_range_of_cache = static_cast<uint64_t>(address - match->base) + total_surface_size <= static_cast<uint64_t>(info.total_bytes) + 4;
 
-    if (ite->first != address && !addr_in_range_of_cache) {
+    if (match->base != address && !addr_in_range_of_cache) {
         return std::nullopt;
     }
 
@@ -1107,7 +1095,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
 
     // TODO: this is true only for linear textures (and also kind of for tiled textures) (and in this case start_x = 0),
     // for swizzled textures this is different
-    const uint32_t data_delta = address - ite->first;
+    const uint32_t data_delta = address - match->base;
     uint32_t start_sourced_line = static_cast<uint32_t>((data_delta / stride_bytes) * state.res_multiplier);
     uint32_t start_x = static_cast<uint32_t>((data_delta % stride_bytes) / bytes_per_pixel_requested * state.res_multiplier);
 

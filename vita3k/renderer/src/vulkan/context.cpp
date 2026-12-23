@@ -601,8 +601,11 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     curr_renderpass_info.setClearValues(curr_clear_values);
     // Keep the timestamps outside render passes. A recording may restart a
     // pass several times, so only its first pass ends the setup interval.
-    if (gpu_phases && gpu_phases->passes++ == 0)
-        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 1);
+    if (gpu_phases) {
+        gpu_phases->begin_pass();
+        if (gpu_phases->passes == 1)
+            render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 1);
+    }
     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
 
     // set the renderpass info ready in case we need to switch between classic and framebuffer fetch usage
@@ -675,7 +678,7 @@ void VKContext::write_rendertarget_set() {
     }
 }
 
-void VKContext::stop_render_pass() {
+void VKContext::stop_render_pass(PassBreak cause) {
     if (!in_renderpass) {
         LOG_ERROR("Stopping render pass while not in render pass");
         return;
@@ -688,6 +691,8 @@ void VKContext::stop_render_pass() {
     }
 
     render_cmd.endRenderPass();
+    if (gpu_phases)
+        gpu_phases->pending = cause;
 
     in_renderpass = false;
 
@@ -1193,7 +1198,7 @@ void VKContext::check_for_macroblock_change(bool is_draw, bool draw_reads_target
         if (in_renderpass) {
             if (state.features.use_texture_viewport) {
                 // no need to copy the texture after this renderpass
-                stop_render_pass();
+                stop_render_pass(PassBreak::Macroblock);
             } else {
                 SceGxmNotification empty_notification{};
                 stop_recording(empty_notification, empty_notification, false);
@@ -1269,7 +1274,7 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
     scene_macroblock_flushed = true;
 
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     const auto snapshot = [&](const vkutil::Image &source, vkutil::Image &copy) {
         const bool recreate = !copy.image || copy.width != source.width || copy.height != source.height || copy.format != source.format;
         if (recreate) {
@@ -1336,7 +1341,7 @@ void VKContext::macrotile_replay_begin(const uint16_t grid_x, const uint16_t gri
 void VKContext::macrotile_replay_pass(const uint32_t pass) {
     MacrotileReplay &r = macrotile_replay;
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     r.pass_index = pass;
     r.pass_x = static_cast<uint16_t>(pass / r.grid_y);
     r.pass_y = static_cast<uint16_t>(pass % r.grid_y);
@@ -1376,7 +1381,7 @@ void VKContext::macrotile_replay_pass(const uint32_t pass) {
 
 void VKContext::macrotile_replay_pass_end() {
     if (in_renderpass)
-        stop_render_pass();
+        stop_render_pass(PassBreak::Replay);
     state.surface_cache.flush_all_pending_casts();
 }
 
@@ -1520,6 +1525,11 @@ void new_frame(VKContext &context) {
                     fmt::format("{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f}", segment.start_us, frame.gpu_frame_timestamp,
                         counts.passes, counts.pipeline_changes, counts.feedback_barriers, counts.visibility_ranges, counts.surface_sync ? 1 : 0,
                         (*phases)[0], (*phases)[1], (*phases)[2], (*phases)[3]));
+                perf_log::write("render_passes", "steady_us,frame,width,height,passes,feedback_barriers,ordered_fetches,target_copies,other_copies,macroblocks,replays,interlocks,other_restarts,repack_draws",
+                    fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{}", segment.start_us, frame.gpu_frame_timestamp,
+                        segment.width, segment.height, counts.passes, counts.feedback_barriers, counts.ordered_fetches,
+                        counts.count(PassBreak::TargetCopy), counts.count(PassBreak::OtherCopy), counts.count(PassBreak::Macroblock),
+                        counts.count(PassBreak::Replay), counts.count(PassBreak::Interlock), counts.count(PassBreak::Other), counts.repack_draws));
             }
         }
         const bool complete = measured == frame.gpu_segments.size() && frame.gpu_segments_skipped == 0;

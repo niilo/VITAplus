@@ -23,6 +23,7 @@
 #include <deque>
 #include <optional>
 #include <renderer/types.h>
+#include <renderer/vulkan/render_pass_stats.h>
 #include <shader/uniform_block.h>
 #include <unordered_map>
 #include <utility>
@@ -141,10 +142,8 @@ struct FrameObject {
     // GPU time of each recording, for the perf-log "gpu_segments" channel.
     static constexpr uint32_t GPU_SEGMENT_CAPACITY = 1024;
     static constexpr uint32_t GPU_QUERY_CAPACITY = GPU_SEGMENT_CAPACITY * gpu_timing::phase_query_count;
-    struct PhaseCounts {
-        uint32_t passes = 0;
+    struct PhaseCounts : RenderPassStats {
         uint32_t pipeline_changes = 0;
-        uint32_t feedback_barriers = 0;
         uint32_t visibility_ranges = 0;
         bool surface_sync = false;
     };
@@ -531,7 +530,7 @@ struct VKContext : public renderer::Context {
 
     void start_recording(bool first_in_scene = false);
     void start_render_pass(bool create_descriptor_set = true);
-    void stop_render_pass();
+    void stop_render_pass(PassBreak cause = PassBreak::Other);
     void write_rendertarget_set();
     void resize_depth_mirror(vk::DeviceSize size);
     void refresh_depth_mirror();

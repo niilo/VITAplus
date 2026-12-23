@@ -56,6 +56,11 @@ if(NOT ANDROID)
 	target_include_directories(renderer-upload-tests PRIVATE include)
 	target_link_libraries(renderer-upload-tests PRIVATE googletest threads)
 	add_test(NAME renderer-upload COMMAND renderer-upload-tests)
+
+	add_executable(renderer-draw-tests tests/draw_tests.cpp)
+	target_include_directories(renderer-draw-tests PRIVATE include)
+	target_link_libraries(renderer-draw-tests PRIVATE googletest)
+	add_test(NAME renderer-draw COMMAND renderer-draw-tests)
 endif()
 
 if(ANDROID)

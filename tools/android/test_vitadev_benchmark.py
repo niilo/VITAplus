@@ -74,6 +74,35 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("227.00 ms starting at 1.000 s", result)
         self.assertIn("queue 215.00 ms, sync 0.50 ms, commands 10.00 ms, display 1.50 ms", result)
 
+    def test_restart_counts_group_by_framebuffer_and_keep_single_pass_samples(self):
+        rows = [r.split(",") for r in (
+            "100,7,768,1024,44,0,9,10,20,7,5,1,0,3",
+            "110,7,1920,1088,1,7,0,0,0,0,0,0,0,1",
+            "200,8,768,1024,1,0,3,0,0,0,0,0,0,0")]
+        report = "\n".join(benchmark.render_pass_report(rows))
+        self.assertIn("12 barriers skipped with rasterization order, 7 explicit barriers", report)
+        self.assertIn("repacked vertex streams across those segments  4", report)
+        self.assertIn("768x1024  22.50 per segment across 2 samples, 43 total restarts", report)
+        self.assertIn("target copies 10, other copies 20, macroblocks 7, tile replay 5, interlock 1", report)
+        self.assertNotIn("1920x1088", report)
+        self.assertEqual(benchmark.render_pass_report([]), [])
+
+    def test_guest_scan_totals_cover_immediate_and_deferred_recordings(self):
+        rows = [["123", "0", "7", "4096", "8192", "6", "1500000"],
+                ["234", "1", "3", "262144", "1048576", "3", "2000000"]]
+        report = "\n".join(benchmark.index_scan_report(rows))
+        self.assertIn("10 total, 3 in deferred lists, 9 with snapshots disabled", report)
+        self.assertIn("266240 indices, 1.0 MiB", report)
+        self.assertIn("3.50 ms total, 2.00 ms maximum", report)
+        self.assertEqual(benchmark.index_scan_report([]), [])
+
+    def test_counter_validation_rejects_impossible_totals(self):
+        for channel, row in (("render_passes", "100,7,768,1024,44,0,9,10,20,7,5,0,0,3"),
+                             ("index_scans", "100,0,3,15,30,4,500")):
+            with patch.object(benchmark, "adb", return_value=benchmark.HEADERS[channel] + "\n" + row + "\n"):
+                with self.assertRaisesRegex(RuntimeError, channel):
+                    benchmark.read_rows(channel)
+
     def test_guest_scene_gaps_exclude_overlaps_and_leading_partial_time(self):
         scenes = [["206000", "1000", "0", "0", "0"],
                   ["230000", "100", "0", "0", "0"],
@@ -176,6 +205,8 @@ class BenchmarkTests(unittest.TestCase):
             "gpu_phases": lines("gpu_phases", "3010000,8,2,20,1,1,0,50.2,11234.0,12.0,1.3"),
             "render_loop": lines("render_loop", "3010000,900,20,10000,500"),
             "guest_scenes": lines("guest_scenes", "3020000,300,200,100,10"),
+            "index_scans": lines("index_scans", "3020000,0,7,4096,8192,6,150000"),
+            "render_passes": lines("render_passes", "3010000,8,768,1024,2,1,0,0,1,0,0,0,0,1"),
             "texture_uploads": lines("texture_uploads", "3035000,10,2,1,1,0,500,700,400,300"),
         }
 
@@ -183,7 +214,8 @@ class BenchmarkTests(unittest.TestCase):
             if args[0] == "shell" and "gpu_busy_percentage" in args[1]:
                 return "97%,820000000,900000000,0"
             if args[0] == "shell":
-                return "Vita3K+ v1.3.8-dev.42 1030842-28832577b\ndriverID: MesaTurnip\nUnrelated log text"
+                return ("Vita3K+ v1.3.8-dev.42 1030842-28832577b\ndriverID: MesaTurnip\n"
+                        "renderer flags: support_rasterized_order_access=true\nUnrelated log text")
             name = Path(args[-1]).stem
             return next(frames) if name == "frames" else channels.get(name, "")
 
@@ -201,6 +233,11 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn("render_loop.csv", archive.namelist())
                 self.assertIn("gpu_phases.csv", archive.namelist())
                 self.assertIn("guest_scenes.csv", archive.namelist())
+                self.assertIn("index_scans.csv", archive.namelist())
+                self.assertIn("render_passes.csv", archive.namelist())
+                self.assertIn("Rasterization order access  true", report)
+                self.assertIn("7 total, 0 in deferred lists", report)
+                self.assertIn("Render passes at 768x1024", report)
                 self.assertIn("texture_uploads.csv", archive.namelist())
                 self.assertIn("Longest guest scene  0.61 ms", report)
                 self.assertIn("staging wait 0.50 ms", report)

@@ -31,6 +31,8 @@ HEADERS = {
     "gpu_phases": "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
     "render_loop": "steady_us,queue_us,sync_us,commands_us,display_us",
     "guest_scenes": "steady_us,build_us,finish_us,snapshot_us,submit_us",
+    "index_scans": "steady_us,deferred,scans,indices,bytes,snapshots_off,scan_ns",
+    "render_passes": "steady_us,frame,width,height,passes,feedback_barriers,ordered_fetches,target_copies,other_copies,macroblocks,replays,interlocks,other_restarts,repack_draws",
     "texture_uploads": "steady_us,frame,tail_reuses,allocations,waits,flushes,wait_us,allocation_us,image_us,layout_us",
     "present_calls": "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
     "display": "steady_us,present_id",
@@ -69,9 +71,13 @@ def read_rows(name):
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", row[1]):
                 raise RuntimeError("Unexpected game ID.")
         elif name in {"present_calls", "display", "display_queries", "renderer_frames", "render_loop",
-                      "guest_scenes", "texture_uploads"}:
+                      "guest_scenes", "texture_uploads", "index_scans", "render_passes"}:
             if not all(v.isdigit() for v in row[1:]):
                 raise RuntimeError("Unexpected value in " + name + ".csv.")
+            if name == "render_passes" and sum(map(int, row[7:13])) != max(0, int(row[4]) - 1):
+                raise RuntimeError("Inconsistent restart counts in render_passes.csv.")
+            if name == "index_scans" and (row[1] not in ("0", "1") or int(row[5]) > int(row[2])):
+                raise RuntimeError("Inconsistent counts in index_scans.csv.")
         elif name == "gpu_phases":
             if not all(v.isdigit() for v in row[1:7]) or not all(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in row[7:]):
                 raise RuntimeError("Unexpected value in gpu_phases.csv.")
@@ -176,13 +182,14 @@ def check_limits():
 def details():
     # Retain only the build and rendering settings. Never save the device log.
     command = ("grep -E 'Vita3K[+] v|Booting game|driverID:|Resolution multiplier:|"
-               "Using the following memory mapping method:' " + ROOT + "/vita3k.log")
+               "support_rasterized_order_access=|Using the following memory mapping method:' " + ROOT + "/vita3k.log")
     # Several launches can share one build header. Use only the last launch's settings.
     log = adb("shell", command, optional=True).rsplit("Vita3K+ v", 1)[-1]
     launch = log.rsplit("Booting game", 1)[-1]
     fields = [
         ("Build", r"^([0-9.]+(?:-dev\.\d+)? \d+-[a-fA-F0-9]{7,40})"),
         ("driverID", r"driverID: ([a-zA-Z0-9_]+)"),
+        ("Rasterization order access", r"support_rasterized_order_access=(true|false)\b"),
         ("Resolution multiplier", r"Resolution multiplier: ([0-9.]+)"),
         ("Memory mapping", r"Using the following memory mapping method: ([a-zA-Z0-9 _-]+)"),
     ]
@@ -261,6 +268,43 @@ def gpu_report(captured, target):
             ms = mean(float(row[column]) for row in rows) / 1000
             result.append(f"{label} in that segment  {ms:.3f} ms average")
     return result
+
+
+def render_pass_report(rows):
+    if not rows:
+        return []
+    groups = defaultdict(list)
+    for row in rows:
+        groups[tuple(row[2:4])].append(tuple(map(int, row[4:])))
+    barriers, ordered, repacked = (sum(int(row[i]) for row in rows) for i in (5, 6, 13))
+    result = [
+        f"Framebuffer synchronization across {len(rows)} sampled segments  "
+        f"{ordered} barriers skipped with rasterization order, {barriers} explicit barriers",
+        f"Draws with repacked vertex streams across those segments  {repacked}",
+    ]
+    for (width, height), samples in sorted(groups.items()):
+        causes = [sum(row[i] for row in samples) for i in range(3, 9)]
+        if not sum(causes):
+            continue
+        labels = ("target copies", "other copies", "macroblocks", "tile replay", "interlock", "other")
+        breakdown = ", ".join(f"{label} {count}" for label, count in zip(labels, causes) if count)
+        passes = mean(row[0] for row in samples)
+        result.append(f"Render passes at {width}x{height}  {passes:.2f} per segment across {len(samples)} samples, "
+                      f"{sum(causes)} total restarts ({breakdown})")
+    return result
+
+
+def index_scan_report(rows):
+    if not rows:
+        return []
+    scans, indices, size, disabled, duration = (sum(int(row[i]) for row in rows) for i in range(2, 7))
+    deferred = sum(int(row[2]) for row in rows if row[1] == "1")
+    peak = max(int(row[6]) for row in rows)
+    return [
+        f"Guest index scans  {scans} total, {deferred} in deferred lists, {disabled} with snapshots disabled",
+        f"Index data scanned  {indices} indices, {size / 2**20:.1f} MiB",
+        f"Index scan time  {duration / 1e6:.2f} ms total, {peak / 1e6:.2f} ms maximum in one scene or list",
+    ]
 
 
 def guest_scene_report(rows, start):
@@ -344,7 +388,9 @@ def diagnostics(captured, start, target=30):
         returned, valid, incomplete = (sum(int(row[i]) for row in queries) for i in (2, 3, 4))
         result.append(f"Vulkan timing queries  {returned} records, {returned - valid} invalid, {incomplete} incomplete batches")
     result.extend(gpu_report(captured, target))
+    result.extend(render_pass_report(captured.get("render_passes", [])))
     result.extend(guest_scene_report(captured.get("guest_scenes", []), start))
+    result.extend(index_scan_report(captured.get("index_scans", [])))
     loops = captured.get("render_loop", [])
     if loops:
         loop = max(loops, key=lambda row: sum(map(int, row[1:])))
