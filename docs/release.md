@@ -5,6 +5,14 @@ Develop from `master`. It adopts the device-tested Plus NGS experiment at
 `archive/master-before-plus-promotion-20261024`. `.ci/provenance.json` records
 both source revisions.
 
+## Build without publishing
+
+Include `[release build]` in the last commit message of a push to `master`.
+For a merged pull request, put the marker in the merge commit message.
+Alternatively, run `Release build` manually on `master` in GitHub Actions.
+Both methods build signed VITA+ and VITAdev APKs and the Linux AppImage.
+Download the artifacts from the workflow run. Publication requires a version tag.
+
 ## Build and publish
 
 Set `.ci/version-base.txt` to the next `major.minor.patch` version and add its

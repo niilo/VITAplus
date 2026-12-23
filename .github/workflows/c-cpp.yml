@@ -3,6 +3,7 @@ name: Release build
 on:
   workflow_dispatch:
   push:
+    branches: ['master']
     tags: ['v*']
 
 permissions:
@@ -16,6 +17,9 @@ env:
 jobs:
   linux-build:
     name: Linux x86_64 (Steam Deck)
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
+      (github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release build]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -68,13 +72,19 @@ jobs:
           path: ${{ env.ARTIFACT_DIR }}
 
   android-release:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.ref_type == 'tag' && !contains(github.ref_name, '-')) ||
+      (github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release build]'))
     uses: ./.github/workflows/android-apk.yml
     with:
       channel: release
     secrets: inherit
 
   android-dev:
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
+      (github.ref == 'refs/heads/master' && contains(github.event.head_commit.message, '[release build]'))
     uses: ./.github/workflows/android-apk.yml
     with:
       channel: dev
