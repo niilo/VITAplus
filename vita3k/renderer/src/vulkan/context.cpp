@@ -226,7 +226,6 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
 
     context.render_target = rt;
     context.scene_timestamp++;
-    context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     // set these values for the pipeline cache
@@ -1560,7 +1559,12 @@ void new_frame(VKContext &context) {
         perf_log::write("renderer_frames", "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
             fmt::format("{},{},{},{},{},{},{},{},{},{}", boundary_us, context.frame_timestamp - 1, stats.lookups, stats.misses,
                 stats.evictions, stats.uploads, stats.source_bytes, stats.upload_us, fence_wait_us, perf_log::now_us() - boundary_us));
+        const auto &uploads = cache.upload_stats;
+        perf_log::write("texture_uploads", "steady_us,frame,tail_reuses,allocations,waits,flushes,wait_us,allocation_us,image_us,layout_us",
+            fmt::format("{},{},{},{},{},{},{},{},{},{}", boundary_us, context.frame_timestamp - 1, uploads.tail_reuses,
+                uploads.allocations, uploads.waits, uploads.flushes, uploads.wait_us, uploads.allocation_us, uploads.image_us, stats.layout_us));
     }
+    cache.upload_stats = {};
     cache.frame_stats = {};
     cache.measure_frame = measure;
     cache.current_frame++;

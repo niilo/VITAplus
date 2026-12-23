@@ -167,6 +167,8 @@ struct Context {
     GxmRecordState record;
 
     CommandList command_list;
+    // Written by the guest thread between sceGxmBeginScene and sceGxmEndScene.
+    int64_t guest_scene_start_us = 0;
     CommandAllocFunc alloc_func;
     CommandFreeFunc free_func;
     std::function<std::string()> describe_command_allocator;

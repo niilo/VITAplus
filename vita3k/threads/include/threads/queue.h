@@ -31,25 +31,38 @@ public:
     // default value: unlimited
     unsigned int maxPendingCount_ = -1;
 
-    std::unique_ptr<T> top(const int ms = 0) {
-        T item{ T() };
-        {
-            std::unique_lock<std::mutex> mlock(mutex_);
-            if (ms == 0) {
-                while (!aborted && queue_.empty()) {
-                    condempty_.wait(mlock);
-                }
-            } else {
-                if (queue_.empty()) {
-                    condempty_.wait_for(mlock, std::chrono::microseconds(ms));
-                }
+    bool peek(T &item, const int timeout_us = 0) {
+        std::unique_lock<std::mutex> mlock(mutex_);
+        if (timeout_us == 0) {
+            while (!aborted && queue_.empty()) {
+                condempty_.wait(mlock);
             }
-            if (aborted || queue_.empty()) {
-                return {};
-            }
-
-            item = queue_.front();
+        } else if (queue_.empty()) {
+            condempty_.wait_for(mlock, std::chrono::microseconds(timeout_us));
         }
+        if (aborted || queue_.empty())
+            return false;
+        item = queue_.front();
+        return true;
+    }
+
+    // A single consumer can check readiness outside the lock and then
+    // discard the item it already copied with peek().
+    bool discard_front() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (aborted || queue_.empty())
+                return false;
+            queue_.pop();
+        }
+        cond_.notify_all();
+        return true;
+    }
+
+    std::unique_ptr<T> top(const int ms = 0) {
+        T item{};
+        if (!peek(item, ms))
+            return {};
         return std::make_unique<T>(item);
     }
 

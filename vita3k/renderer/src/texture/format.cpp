@@ -23,6 +23,7 @@
 #include <gxm/types.h>
 #include <renderer/functions.h>
 #include <renderer/pvrt-dec.h>
+#include <renderer/texture_layout.h>
 #include <util/log.h>
 
 namespace renderer::texture {
@@ -294,20 +295,6 @@ void convert_u2f10f10f10_to_f16f16f16f16(void *dest, const void *data, const uin
     }
 }
 
-// Based on this: http://xen.firefly.nu/up/rearrange.c.html
-// https://fgiesen.wordpress.com/2009/12/13/decoding-morton-codes/
-// Thanks daniel from GXTConvert finding this out first
-
-// Inverse of Part1By1 - "delete" all odd-indexed bits
-static uint32_t compact_one_by_one(uint32_t x) {
-    x &= 0x55555555; // x = -f-e -d-c -b-a -9-8 -7-6 -5-4 -3-2 -1-0
-    x = (x ^ (x >> 1)) & 0x33333333; // x = --fe --dc --ba --98 --76 --54 --32 --10
-    x = (x ^ (x >> 2)) & 0x0f0f0f0f; // x = ---- fedc ---- ba98 ---- 7654 ---- 3210
-    x = (x ^ (x >> 4)) & 0x00ff00ff; // x = ---- ---- fedc ba98 ---- ---- 7654 3210
-    x = (x ^ (x >> 8)) & 0x0000ffff; // x = ---- ---- ---- ---- fedc ba98 7654 3210
-    return x;
-}
-
 uint32_t decode_morton2_y(uint32_t code) {
     return compact_one_by_one(code >> 0);
 }
@@ -350,6 +337,9 @@ void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint1
     }
 
     uint8_t bytes_per_pixel = (bits_per_pixel + 7) >> 3;
+    if (copy_morton_texture(dest, src, width, height, bytes_per_pixel))
+        return;
+
     uint32_t min = std::min(width, height);
     uint32_t k = std::bit_width(min) - 1;
 
@@ -374,21 +364,7 @@ void tiled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t
         return;
     }
 
-    const uint32_t bpp = bits_per_pixel >> 3;
-    const uint32_t width_in_tiles = (width + 31) >> 5;
-
-    for (uint16_t y = 0; y < height; y++) {
-        for (uint16_t x = 0; x < width; x++) {
-            // Calculate texel address in tile
-            const uint32_t texel_offset_in_tile = (x & 0b11111) | ((y & 0b11111) << 5);
-            const uint32_t tile_address = (x >> 5) + width_in_tiles * (y >> 5);
-
-            const uint32_t offset = ((tile_address << 10) | (texel_offset_in_tile)) * bpp;
-
-            // Make scanline
-            memcpy(dest + ((y * width) + x) * bpp, src + offset, bpp);
-        }
-    }
+    copy_tiled_rows(dest, src, width, height, bits_per_pixel >> 3);
 }
 
 uint32_t get_compressed_size(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height) {
@@ -723,19 +699,13 @@ void decompress_bc_image(uint32_t width, uint32_t height, const uint8_t *block_s
     }
 }
 
-/**
- * \brief Solves Z-order on all the blocks of a block compressed texture and stores the resulting pixels in 'dest'.
- *
- * Output results is in format RGBA, with each channel being 8 bits.
- *
- * \param width     Texture width.
- * \param height    Texture height.
- * \param src       Pointer to compressed blocks.
- * \param dest      Pointer to the image where the decompressed pixels will be stored.
- */
+// Reorder compressed blocks without decompressing the texels.
 void resolve_z_order_compressed_image(uint32_t width, uint32_t height, const uint8_t *src, uint8_t *dest, const uint32_t block_size) {
     uint32_t block_count_x = (width + 3) / 4;
     uint32_t block_count_y = (height + 3) / 4;
+
+    if (copy_morton_texture(dest, src, block_count_x, block_count_y, block_size))
+        return;
 
     uint32_t min = std::min(block_count_x, block_count_y);
     uint32_t k = std::bit_width(min) - 1;

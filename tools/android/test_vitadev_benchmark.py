@@ -74,6 +74,29 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("227.00 ms starting at 1.000 s", result)
         self.assertIn("queue 215.00 ms, sync 0.50 ms, commands 10.00 ms, display 1.50 ms", result)
 
+    def test_guest_scene_gaps_exclude_overlaps_and_leading_partial_time(self):
+        scenes = [["206000", "1000", "0", "0", "0"],
+                  ["230000", "100", "0", "0", "0"],
+                  ["200000", "10000", "1000", "2000", "500"]]
+        result = "\n".join(benchmark.guest_scene_report(scenes, 0))
+        self.assertIn("13.50 ms starting at 0.200 s", result)
+        self.assertIn("vertex snapshot 2.00 ms, submit 0.50 ms", result)
+        self.assertIn("gap between guest scenes  16.50 ms", result)
+        self.assertEqual(benchmark.guest_scene_report([], 0), [])
+
+    def test_upload_details_match_the_same_frame_and_time(self):
+        frames = [["1000", "10", "0", "0", "0", "4", "10", "34000", "0", "0"],
+                  ["3000", "11", "0", "0", "0", "1", "10", "20", "0", "0"]]
+        rows = [["3000", "11", "3", "0", "0", "0", "0", "0", "0", "20"],
+                ["1000", "10", "1", "2", "1", "1", "21000", "500", "3500", "2000"]]
+        result = "\n".join(benchmark.upload_report(rows, frames))
+        self.assertIn("earlier buffer reuses 4, allocations 2, waits 1, flushes 1", result)
+        self.assertIn("staging wait 21.00 ms, buffer allocation 0.50 ms", result)
+        self.assertIn("image creation 3.50 ms, texture layout conversion 2.00 ms", result)
+        rows[1][0] = "999"
+        self.assertEqual(len(benchmark.upload_report(rows, frames)), 1)
+        self.assertEqual(benchmark.upload_report([], frames), [])
+
     def test_gpu_counters_keep_valid_fields_and_ignore_unrelated_output(self):
         values = ["99 %,800000000,900000000,0", "107%,700000000,unrelated text,1", ",,,"]
         with patch.object(benchmark, "adb", side_effect=values), patch.object(benchmark.time, "sleep"):
@@ -152,6 +175,8 @@ class BenchmarkTests(unittest.TestCase):
             "renderer_frames": lines("renderer_frames", "3035000,10,15,12,4,8,4096,6500,500,700"),
             "gpu_phases": lines("gpu_phases", "3010000,8,2,20,1,1,0,50.2,11234.0,12.0,1.3"),
             "render_loop": lines("render_loop", "3010000,900,20,10000,500"),
+            "guest_scenes": lines("guest_scenes", "3020000,300,200,100,10"),
+            "texture_uploads": lines("texture_uploads", "3035000,10,2,1,1,0,500,700,400,300"),
         }
 
         def fake_adb(*args, **kwargs):
@@ -175,6 +200,10 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn("97.0% average", report)
                 self.assertIn("render_loop.csv", archive.namelist())
                 self.assertIn("gpu_phases.csv", archive.namelist())
+                self.assertIn("guest_scenes.csv", archive.namelist())
+                self.assertIn("texture_uploads.csv", archive.namelist())
+                self.assertIn("Longest guest scene  0.61 ms", report)
+                self.assertIn("staging wait 0.50 ms", report)
                 self.assertIn(",97,820000000,900000000,0", archive.read("gpu_samples.csv").decode())
                 self.assertNotIn("Unrelated log text", report)
                 self.assertEqual(archive.read("frames.csv").decode(), lines("frames", *games[2:4]))

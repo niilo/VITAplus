@@ -51,6 +51,13 @@ target_include_directories(renderer PUBLIC include)
 target_link_libraries(renderer PUBLIC display mem stb shader glutil threads config util vkutil overlay)
 target_link_libraries(renderer PRIVATE dialog ddspp SDL3::SDL3 stb ffmpeg xxHash::xxhash concurrentqueue)
 
+if(NOT ANDROID)
+	add_executable(renderer-upload-tests tests/upload_tests.cpp)
+	target_include_directories(renderer-upload-tests PRIVATE include)
+	target_link_libraries(renderer-upload-tests PRIVATE googletest threads)
+	add_test(NAME renderer-upload COMMAND renderer-upload-tests)
+endif()
+
 if(ANDROID)
 	target_link_libraries(renderer PRIVATE android adrenotools)
 	option(VITA3K_TEST_FIFO "Use FIFO presentation for the Android frame pacing test" OFF)

@@ -268,13 +268,14 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
         if (state.async_flip_requested.load(std::memory_order_relaxed))
             return;
 
-        // Try to wait for a batch (about 2 or 3ms, game should be fast for this)
+        // Keep a blocked list at the front. The renderer is the only consumer.
         const int64_t queue_start = timings ? perf_log::now_us() : 0;
-        auto cmd_list = state.command_buffer_queue.top(3000);
+        CommandList cmd_list{};
+        const bool available = state.command_buffer_queue.peek(cmd_list, 3000);
         if (timings)
             timings->queue_us += perf_log::now_us() - queue_start;
 
-        if (!cmd_list || !is_cmd_ready(mem, *cmd_list)) {
+        if (!available || !is_cmd_ready(mem, cmd_list)) {
             // beginning of the game or homebrew not using gxm
             if (state.context == nullptr)
                 return;
@@ -284,13 +285,13 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
                 return;
 
             renderer::SyncWaitResult wait_result = renderer::SyncWaitResult::TimedOut;
-            if (cmd_list) {
+            if (available) {
                 const int64_t wait_start = timings ? perf_log::now_us() : 0;
-                wait_result = wait_cmd(mem, *cmd_list);
+                wait_result = wait_cmd(mem, cmd_list);
                 if (timings)
                     timings->sync_us += perf_log::now_us() - wait_start;
             }
-            if (!cmd_list || wait_result != renderer::SyncWaitResult::Ready) {
+            if (!available || wait_result != renderer::SyncWaitResult::Ready) {
                 if (wait_result == renderer::SyncWaitResult::Shutdown)
                     return;
 
@@ -307,8 +308,9 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
             }
         }
 
-        state.command_buffer_queue.pop();
-        process_batch(state, features, mem, config, *cmd_list, timings);
+        if (!state.command_buffer_queue.discard_front())
+            return;
+        process_batch(state, features, mem, config, cmd_list, timings);
     }
 }
 

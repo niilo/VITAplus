@@ -30,6 +30,8 @@ HEADERS = {
     "gpu_segments": "steady_us,frame,draws,width,height,gpu_us",
     "gpu_phases": "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
     "render_loop": "steady_us,queue_us,sync_us,commands_us,display_us",
+    "guest_scenes": "steady_us,build_us,finish_us,snapshot_us,submit_us",
+    "texture_uploads": "steady_us,frame,tail_reuses,allocations,waits,flushes,wait_us,allocation_us,image_us,layout_us",
     "present_calls": "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
     "display": "steady_us,present_id",
     "display_queries": "steady_us,present_id,returned,valid,incomplete",
@@ -66,7 +68,8 @@ def read_rows(name):
         if name == "frames":
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", row[1]):
                 raise RuntimeError("Unexpected game ID.")
-        elif name in {"present_calls", "display", "display_queries", "renderer_frames", "render_loop"}:
+        elif name in {"present_calls", "display", "display_queries", "renderer_frames", "render_loop",
+                      "guest_scenes", "texture_uploads"}:
             if not all(v.isdigit() for v in row[1:]):
                 raise RuntimeError("Unexpected value in " + name + ".csv.")
         elif name == "gpu_phases":
@@ -260,6 +263,45 @@ def gpu_report(captured, target):
     return result
 
 
+def guest_scene_report(rows, start):
+    if not rows:
+        return []
+    scenes = sorted(tuple(map(int, row)) for row in rows)
+    longest = max(scenes, key=lambda row: sum(row[1:]))
+    when, build, finish, snapshot, submit = longest
+    result = [
+        f"Longest guest scene  {sum(longest[1:]) / 1000:.2f} ms starting at {(when - start) / US:.3f} s",
+        f"Time in that scene  build {build / 1000:.2f} ms, finish {finish / 1000:.2f} ms, "
+        f"vertex snapshot {snapshot / 1000:.2f} ms, submit {submit / 1000:.2f} ms",
+    ]
+    # Do not count a partial gap at the start of the window. Scenes from
+    # different guest threads can overlap and finish out of order.
+    last_end = sum(scenes[0])
+    gap, at = 0, last_end
+    for row in scenes[1:]:
+        if row[0] - last_end > gap:
+            gap, at = row[0] - last_end, last_end
+        last_end = max(last_end, sum(row))
+    if gap:
+        result.append(f"Longest gap between guest scenes  {gap / 1000:.2f} ms starting at {(at - start) / US:.3f} s")
+    return result
+
+
+def upload_report(rows, renderer):
+    if not rows:
+        return []
+    reused, allocations, waits, flushes = (sum(int(row[i]) for row in rows) for i in range(2, 6))
+    result = [f"Texture staging  earlier buffer reuses {reused}, allocations {allocations}, waits {waits}, flushes {flushes}"]
+    if renderer:
+        worst = max(renderer, key=lambda row: int(row[7]))
+        detail = next((row for row in rows if row[:2] == worst[:2]), None)
+        if detail and int(worst[7]):
+            wait, allocation, image, layout = (int(value) / 1000 for value in detail[6:])
+            result.append(f"Longest upload frame  staging wait {wait:.2f} ms, buffer allocation {allocation:.2f} ms, "
+                          f"image creation {image:.2f} ms, texture layout conversion {layout:.2f} ms")
+    return result
+
+
 def diagnostics(captured, start, target=30):
     result = []
     presents = captured.get("presents", [])
@@ -302,6 +344,7 @@ def diagnostics(captured, start, target=30):
         returned, valid, incomplete = (sum(int(row[i]) for row in queries) for i in (2, 3, 4))
         result.append(f"Vulkan timing queries  {returned} records, {returned - valid} invalid, {incomplete} incomplete batches")
     result.extend(gpu_report(captured, target))
+    result.extend(guest_scene_report(captured.get("guest_scenes", []), start))
     loops = captured.get("render_loop", [])
     if loops:
         loop = max(loops, key=lambda row: sum(map(int, row[1:])))
@@ -317,6 +360,7 @@ def diagnostics(captured, start, target=30):
         for column, label in ((7, "texture upload work"), (8, "renderer fence wait"), (9, "frame transition")):
             elapsed, when = max((int(row[column]), int(row[0])) for row in renderer)
             result.append(f"Longest {label} in one frame  {elapsed / 1000:.2f} ms at {(when - start) / US:.3f} s")
+    result.extend(upload_report(captured.get("texture_uploads", []), renderer))
     return result
 
 

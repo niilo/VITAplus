@@ -755,10 +755,15 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
 
         if (texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
-            // Convert data to linear layout
-            texture_pixels_lineared.resize(pixels_per_stride * memory_height * bytes_per_pixel);
+            const int64_t layout_start = measure_frame ? perf_log::now_us() : 0;
+            // BC1 and BC4 use half a byte per pixel. Size the intermediate
+            // buffer by the compressed blocks that the conversion writes.
+            const bool compressed_blocks = is_swizzled && gxm::is_bcn_format(base_format);
+            texture_pixels_lineared.resize(compressed_blocks
+                    ? get_compressed_size(base_format, pixels_per_stride, memory_height)
+                    : pixels_per_stride * memory_height * bytes_per_pixel);
 
-            if (is_swizzled && gxm::is_bcn_format(base_format))
+            if (compressed_blocks)
                 // just unswizzle the blocks
                 resolve_z_order_compressed_texture(base_format, texture_pixels_lineared.data(), pixels, pixels_per_stride, memory_height);
             else if (is_swizzled)
@@ -769,6 +774,8 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
                     static_cast<std::uint8_t>(bpp));
 
             pixels = texture_pixels_lineared.data();
+            if (measure_frame)
+                frame_stats.layout_us += perf_log::now_us() - layout_start;
         }
 
         if (!support_dxt && gxm::is_bcn_format(base_format)) {

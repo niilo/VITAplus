@@ -55,6 +55,7 @@
 #include <util/align.h>
 #include <util/bytes.h>
 #include <util/log.h>
+#include <util/perf_log.h>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceGxm);
@@ -1839,6 +1840,7 @@ EXPORT(int, sceGxmBeginScene, SceGxmContext *context, uint32_t flags, const SceG
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_SCENE);
     }
 
+    context->renderer->guest_scene_start_us = perf_log::enabled() ? perf_log::now_us() : 0;
     context->state.fragment_sync_object = fragmentSyncObject;
 
     if (fragmentSyncObject) {
@@ -2887,6 +2889,8 @@ EXPORT(int, sceGxmEndScene, SceGxmContext *context, SceGxmNotification *vertexNo
 
     SceGxmNotification empty_notification = { Ptr<uint32_t>(0), 0 };
 
+    const int64_t scene_start = context->renderer->guest_scene_start_us;
+    const int64_t end_start = scene_start ? perf_log::now_us() : 0;
     // Add command to end the scene
     guest_sched_release_for_block();
     renderer::sync_surface_data(*emuenv.renderer, context->renderer.get(), vertexNotification ? *vertexNotification : empty_notification, fragmentNotification ? *fragmentNotification : empty_notification);
@@ -2900,13 +2904,20 @@ EXPORT(int, sceGxmEndScene, SceGxmContext *context, SceGxmNotification *vertexNo
             nullptr, context->state.fragment_sync_object, cmd_timestamp);
     }
 
+    const int64_t snapshot_start = scene_start ? perf_log::now_us() : 0;
     // the hardware starts vertex processing here so this is when the vertex streams are copied.
     // games may reuse them as soon as that is done (which is long before we can render the scene)
     if (emuenv.renderer->features.enable_memory_mapping)
         renderer::stream_snapshot_kick(emuenv.mem, context->renderer->command_list);
 
-    // Submit our command list
+    const int64_t submit_start = scene_start ? perf_log::now_us() : 0;
     renderer::submit_command_list(*emuenv.renderer, context->renderer.get(), context->renderer->command_list);
+    if (scene_start) {
+        const int64_t submitted = perf_log::now_us();
+        perf_log::write("guest_scenes", "steady_us,build_us,finish_us,snapshot_us,submit_us",
+            fmt::format("{},{},{},{},{}", scene_start, end_start - scene_start, snapshot_start - end_start,
+                submit_start - snapshot_start, submitted - submit_start));
+    }
     renderer::reset_command_list(context->renderer->command_list);
 
     const auto immediate_context = emuenv.gxm.immediate_contexts.find(context);

@@ -128,6 +128,7 @@ public:
         uint32_t uploads = 0;
         uint64_t source_bytes = 0;
         int64_t upload_us = 0;
+        int64_t layout_us = 0;
     } frame_stats;
     bool measure_frame = false;
     YUVConversionCache yuv_conversion_cache;

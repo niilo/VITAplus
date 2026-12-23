@@ -48,7 +48,7 @@ constexpr bool is_frame_timestamp_in_flight(const uint64_t frame_timestamp, cons
 struct TextureStagingBuffer {
     vkutil::Buffer buffer;
     uint32_t used_so_far = 0;
-    uint64_t scene_timestamp = ~0;
+    uint64_t submit_serial = 0;
     uint64_t frame_timestamp = ~0;
     vk::Fence waiting_fence;
 };
@@ -85,8 +85,17 @@ struct VKTextureCache : public TextureCache {
 
     TextureStagingBuffer staging_buffers[NB_TEXTURE_STAGING_BUFFERS];
     uint32_t staging_idx = 0;
-    uint64_t last_waited_scene = 0;
-    uint64_t current_scene_timestamp;
+    uint32_t upload_idx = 0;
+    uint64_t last_waited_serial = 0;
+    struct UploadStats {
+        uint32_t tail_reuses = 0;
+        uint32_t allocations = 0;
+        uint32_t waits = 0;
+        uint32_t flushes = 0;
+        int64_t wait_us = 0;
+        int64_t allocation_us = 0;
+        int64_t image_us = 0;
+    } upload_stats;
 
     std::array<TextureCacheEntry, TextureCacheSize> textures;
     std::vector<vk::Sampler> samplers;
