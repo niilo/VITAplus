@@ -115,7 +115,6 @@ private:
     // because of multithreading, we want the pointers to remain stable
     unordered_map_stable<Sha256Hash, vk::ShaderModule> shaders;
     unordered_map_stable<uint64_t, vk::Pipeline> pipelines;
-    std::unordered_set<uint64_t> raw_pipeline_keys_seen;
 
     // the driver can hand over a pipeline from its cache without compiling it (VK_EXT_pipeline_creation_cache_control)
     bool support_cache_only_creation = false;

@@ -522,10 +522,18 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
         if (total_size > 0) {
             constexpr uint32_t staging_pad = 0x4000; // absorb minor decode overshoot past texture_size
-            texture_staging.assign(static_cast<size_t>(total_size) + staging_pad, 0);
+            const size_t needed = static_cast<size_t>(total_size) + staging_pad;
+            if (texture_staging.size() < needed)
+                texture_staging.resize(needed);
             const uint32_t copied = safe_copy_guest_range(mem, data.address(), texture_staging.data(), total_size);
-            if (copied < total_size)
+            if (copied < total_size) {
+                // only the short-copy tail needs zeroes; the guest copy
+                // overwrites everything else, so a full assign(needed, 0)
+                // per upload was pure waste on dynamic textures
+                std::fill(texture_staging.begin() + copied, texture_staging.begin() + total_size, 0);
                 LOG_WARN_ONCE("upload_texture: guest texture 0x{:08X} size 0x{:X}: only 0x{:X} bytes readable (page-table buffer boundary) — tail zero-filled", data.address(), total_size, copied);
+            }
+            std::fill(texture_staging.begin() + total_size, texture_staging.begin() + needed, 0);
             texture_data = texture_staging.data();
         }
     }

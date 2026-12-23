@@ -2989,9 +2989,21 @@ int VKSurfaceCache::sync_surfaces_for_cpu_read(MemState &mem, Address address, u
     const VKContext &context = *static_cast<VKContext *>(state.context);
     const uint64_t range_end = static_cast<uint64_t>(address) + size;
     std::vector<ColorSurfaceCacheInfo *> to_sync;
-    for (const auto &[base, info] : color_address_lookup) {
-        if (base >= range_end || static_cast<uint64_t>(base) + info->total_bytes <= address)
-            continue;
+    // color_address_lookup is ordered by base address. Only surfaces whose
+    // extent overlaps [address, range_end) can need a sync: walk back from
+    // the first base at or after address while extents reach into the range,
+    // then walk forward until bases pass the range end. The linear scan this
+    // replaces visited every cached surface on each guest-range sync.
+    auto it = color_address_lookup.lower_bound(address);
+    while (it != color_address_lookup.begin()) {
+        auto prev = std::prev(it);
+        if (static_cast<uint64_t>(prev->first) + prev->second->total_bytes <= address)
+            break;
+        it = prev;
+    }
+    for (; it != color_address_lookup.end() && it->first < range_end; ++it) {
+        const auto &[base, info] = *it;
+        (void)base;
         const bool recent = info->last_frame_rendered + MAX_FRAMES_RENDERING > context.frame_timestamp;
         const bool cpu_newer = info->dirty && *info->dirty;
         if (recent && !cpu_newer)

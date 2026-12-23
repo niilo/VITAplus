@@ -102,7 +102,7 @@ void State::update_overlays() {
             if (current_backend == Backend::Vulkan) {
                 constexpr bool log_pipeline_bursts = false;
                 if constexpr (log_pipeline_bursts)
-                    LOG_INFO("[PIPELINE] {} pipeline(s) compiled in this burst ({} since this notice began); key normalisation has avoided {} redundant compile(s) so far this session", newly_compiled, m_shaders_compiled_count, pipelines_redundant_avoided);
+                    LOG_INFO("[PIPELINE] {} pipeline(s) compiled in this burst ({} since this notice began); pipeline cache hits have avoided {} compile(s) so far this session", newly_compiled, m_shaders_compiled_count, pipelines_redundant_avoided);
             }
 
             auto notice = overlay_manager->get<overlay::shader_compile_notice>();

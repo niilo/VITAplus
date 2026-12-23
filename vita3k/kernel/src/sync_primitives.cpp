@@ -176,13 +176,28 @@ std::atomic<uint64_t> evf_ring_next{ 0 };
 // every thread that EVER set each flag: the provable-cycle breaker needs "who could wake this"
 std::mutex evf_setters_mutex;
 std::unordered_map<SceUID, std::set<SceUID>> evf_setters;
+// bumped when evf_setters is cleared, so thread-local record caches cannot
+// skip an insert that a clear has just dropped
+std::atomic<uint64_t> evf_setters_generation{ 0 };
+// the last (flag, thread) pair this thread inserted; the common case is one
+// thread setting the same flag repeatedly, which otherwise takes the global
+// mutex and a hash probe on every set
+thread_local SceUID evf_last_recorded_flag = 0;
+thread_local SceUID evf_last_recorded_thread = 0;
+thread_local uint64_t evf_last_recorded_generation = 0;
 std::mutex evf_dead_since_mutex;
 std::unordered_map<SceUID, uint64_t> evf_dead_since;
 
 void evf_record(SceUID evf, SceUID thread, uint8_t op, uint32_t bits, uint32_t flags_after, uint32_t woken) {
     if (op == 0 && thread > 0) {
-        const std::lock_guard<std::mutex> lock(evf_setters_mutex);
-        evf_setters[evf].insert(thread);
+        const uint64_t generation = evf_setters_generation.load(std::memory_order_relaxed);
+        if (thread != evf_last_recorded_thread || evf != evf_last_recorded_flag || generation != evf_last_recorded_generation) {
+            const std::lock_guard<std::mutex> lock(evf_setters_mutex);
+            evf_setters[evf].insert(thread);
+            evf_last_recorded_thread = thread;
+            evf_last_recorded_flag = evf;
+            evf_last_recorded_generation = generation;
+        }
     }
     const uint64_t idx = evf_ring_next.fetch_add(1, std::memory_order_relaxed);
     const uint64_t ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -2421,6 +2436,7 @@ void KernelState::clear_evf_cycle_history() {
     {
         const std::lock_guard<std::mutex> lock(evf_setters_mutex);
         evf_setters.clear();
+        evf_setters_generation.fetch_add(1, std::memory_order_relaxed);
     }
     const std::lock_guard<std::mutex> lock(evf_dead_since_mutex);
     evf_dead_since.clear();

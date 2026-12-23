@@ -1766,24 +1766,22 @@ void PipelineCache::bisect_pipeline_failure(const vk::GraphicsPipelineCreateInfo
 
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem, bool vertex_store_pass) {
     const GxmRecordState &record = context.record;
+    // One hash per retrieve. A second raw-record hash used to feed only the
+    // redundant-compile statistic; hits are counted directly instead.
     uint64_t key = hash_pipeline_record(record);
-    uint64_t raw_key = XXH3_64bits(&record, record_pipeline_len);
 
     // add the hash of the blending
     const std::shared_ptr<ProgramBinding> &fragment_program_binding = record.fragment_program_binding;
     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
         fragment_program_binding->fragment_program.get());
     key ^= fragment_program.blending_hash;
-    raw_key ^= fragment_program.blending_hash;
 
     // add the hash of the attribute and stream layout
     const std::shared_ptr<ProgramBinding> &vertex_program_binding = record.vertex_program_binding;
     key ^= vertex_program_binding->key_hash;
-    raw_key ^= vertex_program_binding->key_hash;
 
     // and also add the primitive type
     key ^= static_cast<uint64_t>(type);
-    raw_key ^= static_cast<uint64_t>(type);
 
     uint64_t variant_bits = 0;
     const SceGxmProgram *key_fragment_gxp = fragment_program_binding->program();
@@ -1793,18 +1791,13 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (key_one_channel > 0)
         variant_bits |= static_cast<uint64_t>(key_one_channel) << 48;
     key ^= variant_bits;
-    raw_key ^= variant_bits;
-    if (vertex_store_pass) {
+    if (vertex_store_pass)
         key ^= 0x9E3779B97F4A7C15ull;
-        raw_key ^= 0x9E3779B97F4A7C15ull;
-    }
 
     const uint32_t cast_units = context.curr_frag_ublock.cast_sampler_bits | context.curr_frag_ublock.cast_phase_bits | context.curr_frag_ublock.raw_cast_bits;
     const bool has_casts = (cast_units & fragment_program_binding->fragment_program->textures_used.to_ulong()) != 0;
-    if (has_casts) {
+    if (has_casts)
         key ^= 0xC2B2AE3D27D4EB4Full;
-        raw_key ^= 0xC2B2AE3D27D4EB4Full;
-    }
 
     // can't use constexpr because of apple clang...
     const vk::Pipeline pipeline_compiling = std::bit_cast<vk::Pipeline, uint64_t>(~0ULL);
@@ -1819,8 +1812,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         if (it->second != nullptr) {
             if (it->second == pipeline_failed)
                 return nullptr;
-            if (raw_pipeline_keys_seen.insert(raw_key).second)
-                state.pipelines_redundant_avoided++;
+            state.pipelines_redundant_avoided++;
             if (it->second == pipeline_compiling) {
                 // a worker is compiling it for an earlier draw (a draw that must not be skipped waits for it)
                 if (!use_async_compilation || !must_not_skip_draw(record, consider_for_async))
@@ -1836,7 +1828,6 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         // the pipeline hash was not in the cache;
         it = pipelines.insert({ key, pipeline_compiling }).first;
     }
-    raw_pipeline_keys_seen.insert(raw_key);
 
     // get the correct renderpass here
     const SceGxmProgram *gxm_fragment_shader = fragment_program_binding->program();
