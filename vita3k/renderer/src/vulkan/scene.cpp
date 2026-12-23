@@ -557,6 +557,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             barriers[1].image = context.current_color_raw_image->image;
         context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
             vk::DependencyFlagBits::eByRegion, {}, {}, vk::ArrayProxy<const vk::ImageMemoryBarrier>(barrier_count, barriers.data()));
+        if (context.gpu_phases)
+            ++context.gpu_phases->feedback_barriers;
     } else if (context.state.features.support_shader_interlock
         && (fragment_program_gxp.is_frag_color_used() != context.last_draw_was_framebuffer_fetch || depth_mirror_refresh)) {
         // restart the render pass to act as a barrier
@@ -573,6 +575,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         }
 
         context.render_cmd.beginRenderPass(context.curr_renderpass_info, vk::SubpassContents::eInline);
+        if (context.gpu_phases)
+            ++context.gpu_phases->passes;
         context.last_draw_was_framebuffer_fetch = fragment_program_gxp.is_frag_color_used();
     }
 
@@ -785,6 +789,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
             vk::DependencyFlagBits::eByRegion, {}, {}, {});
     }
+    if (context.gpu_phases && context.scene_draw_calls && context.current_pipeline != context.last_draw_pipeline)
+        ++context.gpu_phases->pipeline_changes;
     context.last_draw_pipeline = context.current_pipeline;
 
     context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);

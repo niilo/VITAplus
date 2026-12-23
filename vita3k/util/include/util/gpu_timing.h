@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -64,6 +65,35 @@ inline std::optional<double> elapsed_us(uint64_t start, uint64_t end, uint32_t v
         return std::nullopt;
     const uint64_t mask = valid_bits == 64 ? ~uint64_t{ 0 } : (uint64_t{ 1 } << valid_bits) - 1;
     return static_cast<double>((end - start) & mask) * period_ns / 1000.0;
+}
+
+// Sample the intermediate timestamps once every eight frames. All recordings
+// still have start and end timestamps, even on frames without phase timings.
+constexpr uint32_t phase_query_count = 5;
+constexpr uint32_t queries_per_segment(uint64_t frame) {
+    return frame % 8 == 0 ? phase_query_count : 2;
+}
+
+struct Timestamp {
+    uint64_t ticks;
+    uint64_t available;
+};
+
+inline std::optional<std::array<double, 4>> phase_times_us(const Timestamp *timestamps, uint32_t bits, double period_ns) {
+    std::array<double, 4> phases{};
+    if (!timestamps[0].available)
+        return std::nullopt;
+    double previous = 0;
+    for (std::size_t i = 0; i < phases.size(); ++i) {
+        if (!timestamps[i + 1].available)
+            return std::nullopt;
+        const auto elapsed = elapsed_us(timestamps[0].ticks, timestamps[i + 1].ticks, bits, period_ns);
+        if (!elapsed || *elapsed < previous)
+            return std::nullopt;
+        phases[i] = *elapsed - previous;
+        previous = *elapsed;
+    }
+    return phases;
 }
 
 } // namespace gpu_timing

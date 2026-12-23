@@ -39,6 +39,67 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("median 66.67 ms", summary)
         self.assertIn("8 records, 3 invalid, 1 incomplete", summary)
 
+    def test_gpu_report_uses_complete_frames_and_matches_longest_by_start(self):
+        data = {
+            "gpu_frames": [["100", "8", "2", "2", "0", "34000"],
+                           ["200", "9", "2", "2", "0", "50000"],
+                           ["300", "10", "1", "1", "1", ""],
+                           ["400", "11", "1", "1", "0", "19000"]],
+            "gpu_segments": [["100", "8", "2", "768", "384", "6000"],
+                             ["110", "8", "440", "1920", "1088", "27000"],
+                             ["200", "9", "12", "480", "272", "45000"],
+                             ["300", "10", "6", "480", "272", "60000"],
+                             ["400", "11", "5", "960", "544", "19000"]],
+            "gpu_phases": [["110", "8", "4", "5", "1", "0", "1", "1000", "24000", "0", "2000"],
+                           ["100", "8", "1", "0", "0", "0", "0", "0", "6000", "0", "0"]],
+        }
+        report = "\n".join(benchmark.gpu_report(data, 30))
+        self.assertIn("26.00 ms average", report)
+        self.assertIn("0/2 complete frames", report)
+        self.assertIn("23.00 ms average", report)
+        self.assertIn("33.00 ms, without phase data 19.00 ms", report)
+        self.assertIn("1920x1088 in 1/1", report)
+        self.assertIn("4.0 passes, 5.0 pipeline changes", report)
+        self.assertIn("Rendering in that segment  24.000 ms", report)
+        self.assertIn("Surface sync in that segment  2.000 ms", report)
+        del data["gpu_phases"]
+        report = "\n".join(benchmark.gpu_report(data, 60))
+        self.assertIn("2/2 complete frames", report)
+        self.assertNotIn("1920x1088", report)
+
+    def test_render_loop_reports_waits_in_the_same_loop(self):
+        data = {"render_loop": [["1000", "50", "5000", "3000", "2000"],
+                                ["1001000", "215000", "500", "10000", "1500"]]}
+        result = "\n".join(benchmark.diagnostics(data, 1000))
+        self.assertIn("227.00 ms starting at 1.000 s", result)
+        self.assertIn("queue 215.00 ms, sync 0.50 ms, commands 10.00 ms, display 1.50 ms", result)
+
+    def test_gpu_counters_keep_valid_fields_and_ignore_unrelated_output(self):
+        values = ["99 %,800000000,900000000,0", "107%,700000000,unrelated text,1", ",,,"]
+        with patch.object(benchmark, "adb", side_effect=values), patch.object(benchmark.time, "sleep"):
+            samples = benchmark.sample_gpu()
+        self.assertEqual([row[1:] for row in samples], [["99", "800000000", "900000000", "0"],
+                                                       ["", "700000000", "", "1"]])
+        report = "\n".join(benchmark.gpu_sample_report(samples))
+        self.assertIn("99.0% average", report)
+        self.assertIn("700 to 800 MHz", report)
+        self.assertIn("throttling flag set  1/2", report)
+
+    def test_partial_gpu_phase_line_is_ignored_and_invalid_fields_fail(self):
+        header = benchmark.HEADERS["gpu_phases"] + "\n"
+        with patch.object(benchmark, "adb", return_value=header + "200,8,2,2,"):
+            self.assertEqual(benchmark.read_rows("gpu_phases"), [])
+        with patch.object(benchmark, "adb", return_value=header + "200,8,2,2,0,1,1,2.1,,0.0,1.0\n"):
+            with self.assertRaisesRegex(RuntimeError, "gpu_phases"):
+                benchmark.read_rows("gpu_phases")
+
+    def test_no_gpu_access_still_waits_for_the_capture(self):
+        with patch.object(benchmark, "adb", return_value=",,,"), patch.object(benchmark.time, "sleep") as sleep, \
+                patch.object(benchmark.time, "monotonic", side_effect=[0, 0, 2, 2]):
+            self.assertEqual(benchmark.sample_gpu(), [])
+        self.assertEqual(sum(call.args[0] for call in sleep.call_args_list), benchmark.SECONDS + 4)
+        self.assertIn("unavailable", benchmark.gpu_sample_report([])[0])
+
     def test_check_limits_reads_game_mode_and_keeps_unrelated_output_private(self):
         values = ["current mode: PERFORMANCE, available game modes: [STANDARD,PERFORMANCE]",
                   "[Game Mode:2,Scaling:1.0,Use Angle:false,Fps:30,Loading Boost Duration:0]",
@@ -89,9 +150,13 @@ class BenchmarkTests(unittest.TestCase):
             "present_calls": lines("present_calls", "3000000,1,1,2,3,4000,2,1,1"),
             "display": lines("display", "3030000,1") + "3100000,2",
             "renderer_frames": lines("renderer_frames", "3035000,10,15,12,4,8,4096,6500,500,700"),
+            "gpu_phases": lines("gpu_phases", "3010000,8,2,20,1,1,0,50.2,11234.0,12.0,1.3"),
+            "render_loop": lines("render_loop", "3010000,900,20,10000,500"),
         }
 
         def fake_adb(*args, **kwargs):
+            if args[0] == "shell" and "gpu_busy_percentage" in args[1]:
+                return "97%,820000000,900000000,0"
             if args[0] == "shell":
                 return "Vita3K+ v1.3.8-dev.42 1030842-28832577b\ndriverID: MesaTurnip\nUnrelated log text"
             name = Path(args[-1]).stem
@@ -107,6 +172,10 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn("Mailbox, surface Rotate90, swapchain Identity", report)
                 self.assertIn("4.00 ms", report)
                 self.assertIn("MesaTurnip", report)
+                self.assertIn("97.0% average", report)
+                self.assertIn("render_loop.csv", archive.namelist())
+                self.assertIn("gpu_phases.csv", archive.namelist())
+                self.assertIn(",97,820000000,900000000,0", archive.read("gpu_samples.csv").decode())
                 self.assertNotIn("Unrelated log text", report)
                 self.assertEqual(archive.read("frames.csv").decode(), lines("frames", *games[2:4]))
                 self.assertEqual(archive.read("display.csv").decode(), lines("display", "3030000,1"))

@@ -126,3 +126,7 @@ assets remain those of the tested Plus base unless a focused change says why.
 Device performance, power and thermals have not been measured in the cloud.
 Use matched scenes and quote the actual Vulkan `driverID` for rendering or
 performance claims. Release instructions are in `docs/release.md`.
+
+When you change `tools/android/vitadev_benchmark.py`, refresh the standalone
+copy at `build/vitadev_benchmark.py` and verify that the files match. Use
+`python build/vitadev_benchmark.py` from the repository root for gameplay captures.

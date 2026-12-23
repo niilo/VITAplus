@@ -3,12 +3,13 @@
 
 import argparse
 from bisect import bisect_left
+from collections import defaultdict
 import csv
 import io
 import math
 import re
 import shutil
-from statistics import median
+from statistics import mean, median
 import subprocess
 import sys
 import time
@@ -27,16 +28,19 @@ HEADERS = {
     "scenes": "steady_us,draws,record_us",
     "gpu_frames": "steady_us,frame,segments,measured,skipped,gpu_span_us",
     "gpu_segments": "steady_us,frame,draws,width,height,gpu_us",
+    "gpu_phases": "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
+    "render_loop": "steady_us,queue_us,sync_us,commands_us,display_us",
     "present_calls": "steady_us,present_id,acquire_us,image_wait_us,submit_us,present_us,surface_transform,pre_transform,present_mode",
     "display": "steady_us,present_id",
     "display_queries": "steady_us,present_id,returned,valid,incomplete",
     "renderer_frames": "steady_us,frame,lookups,misses,evictions,uploads,source_bytes,upload_us,fence_wait_us,boundary_us",
 }
+GPU_SAMPLE_HEADER = "elapsed_ms,gpu_busy_pct,gpuclk_hz,max_gpuclk_hz,throttling"
 
 
-def adb(*args, optional=False):
+def adb(*args, optional=False, timeout=30):
     p = subprocess.run(["adb", *args], stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, timeout=30)
+                       stderr=subprocess.PIPE, timeout=timeout)
     if p.returncode:
         if optional:
             return ""
@@ -62,14 +66,66 @@ def read_rows(name):
         if name == "frames":
             if not re.fullmatch(r"[A-Za-z0-9._-]{1,24}", row[1]):
                 raise RuntimeError("Unexpected game ID.")
-        elif name in {"present_calls", "display", "display_queries", "renderer_frames"}:
+        elif name in {"present_calls", "display", "display_queries", "renderer_frames", "render_loop"}:
             if not all(v.isdigit() for v in row[1:]):
                 raise RuntimeError("Unexpected value in " + name + ".csv.")
+        elif name == "gpu_phases":
+            if not all(v.isdigit() for v in row[1:7]) or not all(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in row[7:]):
+                raise RuntimeError("Unexpected value in gpu_phases.csv.")
         elif any(not re.fullmatch(r"-?\d+(?:\.\d+)?", v) for v in row[1:] if v):
             raise RuntimeError("Unexpected value in " + name + ".csv.")
     if name == "frames" and not rows:
         raise RuntimeError("No frames yet. Start the game and wait for gameplay.")
     return rows
+
+
+def sample_gpu():
+    """Read optional Adreno counters over USB during the existing capture window."""
+    command = ('kg=/sys/class/kgsl/kgsl-3d0; '
+               'echo "$(cat $kg/gpu_busy_percentage 2>/dev/null),$(cat $kg/gpuclk 2>/dev/null),'
+               '$(cat $kg/max_gpuclk 2>/dev/null),$(cat $kg/throttling 2>/dev/null)"')
+    # The host clock schedules the samples. Do not equate it with the device's
+    # steady clock or attribute a sample to an individual frame.
+    start = time.monotonic() + 2
+    samples = []
+    for second in range(SECONDS):
+        delay = start + second - time.monotonic()
+        if delay < -1:
+            continue
+        time.sleep(max(0, delay))
+        elapsed_ms = round((time.monotonic() - start) * 1000)
+        try:
+            text = adb("shell", command, optional=True, timeout=2).strip()
+        except subprocess.TimeoutExpired:
+            break
+        values = text.split(",")
+        if len(values) != 4:
+            break
+        values[0] = values[0].rstrip("% ").strip()
+        values = [v if re.fullmatch(r"[0-9]{1,12}", v) else "" for v in values]
+        if values[0] and int(values[0]) > 100:
+            values[0] = ""
+        if not any(values):
+            break
+        samples.append([str(elapsed_ms), *values])
+    time.sleep(max(0, start + SECONDS + 2 - time.monotonic()))
+    return samples
+
+
+def gpu_sample_report(samples):
+    busy = [int(row[1]) for row in samples if row[1]]
+    clocks = [int(row[2]) / 1e6 for row in samples if row[2]]
+    throttling = [int(row[4]) for row in samples if row[4]]
+    result = []
+    if busy:
+        result.append(f"Device GPU busy  {mean(busy):.1f}% average, {max(busy)}% peak across {len(busy)} samples")
+    else:
+        result.append("Device GPU utilization unavailable.")
+    if clocks:
+        result.append(f"Device GPU clock  {min(clocks):.0f} to {max(clocks):.0f} MHz")
+    if throttling:
+        result.append(f"Device GPU throttling flag set  {sum(v != 0 for v in throttling)}/{len(throttling)} samples")
+    return result
 
 
 def check_limits():
@@ -150,7 +206,61 @@ def worst_second(times, start):
     return min((bisect_left(times, t + US) - bisect_left(times, t), t) for t in windows)
 
 
-def diagnostics(captured, start):
+def gpu_report(captured, target):
+    # The window can cut through a frame. Only compare fully captured frames
+    # with a complete set of GPU timestamps.
+    segments = defaultdict(list)
+    for row in captured.get("gpu_segments", []):
+        segments[row[1]].append(row)
+    phases = {(row[1], row[0]): row for row in captured.get("gpu_phases", [])}
+    totals, longest, sampled = [], [], []
+    with_phases, without_phases = [], []
+    for start, frame, count, measured, skipped, span in captured.get("gpu_frames", []):
+        rows = segments.get(frame, [])
+        if (not rows or not span or skipped != "0" or count != measured or str(len(rows)) != count
+                or rows[0][0] != start or any(not row[5] for row in rows)):
+            continue
+        times = [float(row[5]) / 1000 for row in rows]
+        totals.append(sum(times))
+        index = times.index(max(times))
+        longest.append(times[index])
+        row = rows[index]
+        phase = phases.get((frame, row[0]))
+        if phase and sum(r[0] == row[0] for r in rows) == 1:
+            sampled.append((row, phase))
+            with_phases.append(totals[-1])
+        elif not any((frame, r[0]) in phases for r in rows):
+            without_phases.append(totals[-1])
+    if not totals or not sum(totals):
+        return []
+    p95 = sorted(totals)[math.ceil(0.95 * len(totals)) - 1]
+    over = sum(total > 1000 / target for total in totals)
+    result = [
+        f"Sum of GPU segment times  {mean(totals):.2f} ms average, {p95:.2f} ms at the 95th percentile",
+        f"GPU segment sums over {1000 / target:.2f} ms  {over}/{len(totals)} complete frames",
+        f"Longest segment per frame  {mean(longest):.2f} ms average, {sum(longest) / sum(totals):.1%} of summed time",
+        "GPU timestamps include waits. They do not measure hardware utilization.",
+    ]
+    # Older builds recorded the dimensions before selecting the framebuffer.
+    # Only use dimensions from recordings with the new phase measurements.
+    if sampled:
+        if without_phases:
+            result.append(f"Average GPU sum on frames with phase data  {mean(with_phases):.2f} ms, without phase data {mean(without_phases):.2f} ms")
+        groups = defaultdict(list)
+        for segment, phase in sampled:
+            groups[(segment[3], segment[4])].append(phase)
+        width, height = max(groups, key=lambda size: len(groups[size]))
+        rows = groups[(width, height)]
+        result.append(f"Most frequent framebuffer for the longest segment  {width}x{height} in {len(rows)}/{len(sampled)} sampled frames")
+        passes, changes, barriers = (mean(int(row[i]) for row in rows) for i in (2, 3, 4))
+        result.append(f"Average counts for that segment  {passes:.1f} passes, {changes:.1f} pipeline changes, {barriers:.1f} framebuffer feedback barriers")
+        for column, label in enumerate(("Setup", "Rendering", "Visibility queries", "Surface sync"), 7):
+            ms = mean(float(row[column]) for row in rows) / 1000
+            result.append(f"{label} in that segment  {ms:.3f} ms average")
+    return result
+
+
+def diagnostics(captured, start, target=30):
     result = []
     presents = captured.get("presents", [])
     if presents:
@@ -191,6 +301,13 @@ def diagnostics(captured, start):
     if queries:
         returned, valid, incomplete = (sum(int(row[i]) for row in queries) for i in (2, 3, 4))
         result.append(f"Vulkan timing queries  {returned} records, {returned - valid} invalid, {incomplete} incomplete batches")
+    result.extend(gpu_report(captured, target))
+    loops = captured.get("render_loop", [])
+    if loops:
+        loop = max(loops, key=lambda row: sum(map(int, row[1:])))
+        queue, sync, commands, display_ms = [int(value) / 1000 for value in loop[1:]]
+        result.append(f"Longest render loop  {queue + sync + commands + display_ms:.2f} ms starting at {(int(loop[0]) - start) / US:.3f} s")
+        result.append(f"Time in that loop  queue {queue:.2f} ms, sync {sync:.2f} ms, commands {commands:.2f} ms, display {display_ms:.2f} ms")
     renderer = captured.get("renderer_frames", [])
     if renderer:
         totals = [sum(int(row[i]) for row in renderer) for i in range(2, 7)]
@@ -245,7 +362,7 @@ def capture(target, limits_only=False):
     start = int(baseline[-1][0]) + 2 * US
     end = start + SECONDS * US
     print("Play the same route for about 65 seconds. Keep playing until collection starts.", flush=True)
-    time.sleep(SECONDS + 4)
+    samples = sample_gpu()
     print("Collecting results. Keep the game open.", flush=True)
     frames = read_rows("frames")
     check_progress(baseline, frames)
@@ -259,7 +376,10 @@ def capture(target, limits_only=False):
         selected = [r for r in rows if start <= int(r[0]) < end]
         if selected:
             captured[name] = selected
-    summary = summarize(captured.get("frames", []), start, target) + diagnostics(captured, start) + details() + limits
+    summary = summarize(captured.get("frames", []), start, target) + diagnostics(captured, start, target)
+    summary += gpu_sample_report(samples) + details() + limits
+    if samples:
+        captured["gpu_samples"] = samples
     summary.append("Recorded CSV files  " + ", ".join(captured))
     missing = [name for name in HEADERS if name not in captured]
     if missing:
@@ -271,7 +391,7 @@ def capture(target, limits_only=False):
         archive.writestr("summary.txt", "\n".join(summary) + "\n")
         for name, rows in captured.items():
             output = io.StringIO()
-            output.write(HEADERS[name] + "\n")
+            output.write((GPU_SAMPLE_HEADER if name == "gpu_samples" else HEADERS[name]) + "\n")
             csv.writer(output, lineterminator="\n").writerows(rows)
             archive.writestr(name + ".csv", output.getvalue())
     print("\n".join(summary))

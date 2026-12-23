@@ -461,13 +461,18 @@ void VKContext::start_recording(bool first_in_scene) {
                 state.gpu_timestamp_bits = 0;
             }
         }
-        if (frame.gpu_query_pool && frame.gpu_segments.size() < FrameObject::GPU_QUERY_CAPACITY / 2) {
-            frame.gpu_frame_timestamp = frame_timestamp;
-            gpu_query_index = static_cast<int32_t>(frame.gpu_segments.size() * 2);
-            frame.gpu_segments.push_back({ scene_start_us, 0, current_fb_width, current_fb_height });
+        if (frame.gpu_query_pool && frame.gpu_segments.size() < FrameObject::GPU_SEGMENT_CAPACITY) {
+            if (frame.gpu_segments.empty()) {
+                frame.gpu_frame_timestamp = frame_timestamp;
+                frame.gpu_query_stride = gpu_timing::queries_per_segment(frame_timestamp);
+            }
+            if (frame.gpu_query_stride == gpu_timing::phase_query_count)
+                gpu_phases.emplace();
+            gpu_query_index = static_cast<int32_t>(frame.gpu_segments.size() * frame.gpu_query_stride);
+            frame.gpu_segments.push_back({ scene_start_us });
             // Use the render buffer: the prerender buffer can be reset while
             // recording texture uploads. The interval includes upload waits.
-            render_cmd.resetQueryPool(frame.gpu_query_pool, gpu_query_index, 2);
+            render_cmd.resetQueryPool(frame.gpu_query_pool, gpu_query_index, frame.gpu_query_stride);
             render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, frame.gpu_query_pool, gpu_query_index);
         } else if (frame.gpu_query_pool) {
             frame.gpu_segments_skipped++;
@@ -595,6 +600,10 @@ void VKContext::start_render_pass(bool create_descriptor_set) {
     curr_clear_values[1].depthStencil = ds_clear;
     curr_clear_values[2].depthStencil = ds_clear;
     curr_renderpass_info.setClearValues(curr_clear_values);
+    // Keep the timestamps outside render passes. A recording may restart a
+    // pass several times, so only its first pass ends the setup interval.
+    if (gpu_phases && gpu_phases->passes++ == 0)
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 1);
     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
 
     // set the renderpass info ready in case we need to switch between classic and framebuffer fetch usage
@@ -789,6 +798,13 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     if (in_renderpass)
         stop_render_pass();
 
+    if (gpu_phases) {
+        const auto pool = state.frame().gpu_query_pool;
+        if (!gpu_phases->passes)
+            render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, gpu_query_index + 1);
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, gpu_query_index + 2);
+    }
+
     struct VisibilityRange {
         uint32_t offset;
         uint32_t size;
@@ -825,6 +841,9 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         current_visibility_buffer->queries_used.assign(current_visibility_buffer->size, false);
     }
 
+    if (gpu_phases)
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.frame().gpu_query_pool, gpu_query_index + 3);
+
     // remember which part of the colour surface this scene's draws could have touched (for write-back bounds)
     state.surface_cache.note_scene_draw_rect(draw_rect_x0, draw_rect_y0, draw_rect_x1, draw_rect_y1);
     ColorSurfaceCacheInfo *surface_info = nullptr;
@@ -833,8 +852,18 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 
     if (gpu_query_index >= 0) {
         auto &frame = state.frame();
-        frame.gpu_segments[gpu_query_index / 2].draws = scene_draw_calls;
-        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, frame.gpu_query_pool, gpu_query_index + 1);
+        auto &segment = frame.gpu_segments[gpu_query_index / frame.gpu_query_stride];
+        segment.draws = scene_draw_calls;
+        // set_context starts recording before it selects the new framebuffer.
+        segment.width = current_fb_width;
+        segment.height = current_fb_height;
+        if (gpu_phases) {
+            gpu_phases->visibility_ranges = static_cast<uint32_t>(occlusion_ranges.size());
+            gpu_phases->surface_sync = surface_info != nullptr;
+            segment.counts = *gpu_phases;
+            gpu_phases.reset();
+        }
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, frame.gpu_query_pool, gpu_query_index + frame.gpu_query_stride - 1);
         gpu_query_index = -1;
     }
 
@@ -1454,37 +1483,45 @@ void new_frame(VKContext &context) {
     // The fence waits above completed this frame object's submissions. Read
     // only the timestamps that are available, without another wait.
     if (!frame.gpu_segments.empty()) {
-        struct Timestamp {
-            uint64_t ticks;
-            uint64_t available;
-        };
+        using gpu_timing::Timestamp;
         uint32_t measured = 0;
         uint64_t first = 0, last = 0;
         const uint32_t bits = context.state.gpu_timestamp_bits;
         const double period = context.state.physical_device_properties.limits.timestampPeriod;
         // A reset recorded in an unsubmitted buffer has not cleared the old
         // availability bit, so only submitted segments are read.
-        std::vector<Timestamp> results(frame.gpu_segments_submitted * 2);
+        const uint32_t stride = frame.gpu_query_stride;
+        std::vector<Timestamp> results(frame.gpu_segments_submitted * stride);
         const auto result = results.empty() ? vk::Result::eNotReady
                                             : device.getQueryPoolResults(frame.gpu_query_pool, 0, static_cast<uint32_t>(results.size()),
                                                   results.size() * sizeof(Timestamp), results.data(), sizeof(Timestamp),
                                                   vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
         for (uint32_t i = 0; i < frame.gpu_segments_submitted; i++) {
-            const auto *timestamps = results.data() + i * 2;
+            const auto *timestamps = results.data() + i * stride;
             if ((result != vk::Result::eSuccess && result != vk::Result::eNotReady)
-                || !timestamps[0].available || !timestamps[1].available)
+                || !timestamps[0].available || !timestamps[stride - 1].available)
                 continue;
-            const auto duration = gpu_timing::elapsed_us(timestamps[0].ticks, timestamps[1].ticks, bits, period);
+            const auto duration = gpu_timing::elapsed_us(timestamps[0].ticks, timestamps[stride - 1].ticks, bits, period);
             if (!duration)
                 continue;
             if (measured == 0)
                 first = timestamps[0].ticks;
-            last = timestamps[1].ticks;
+            last = timestamps[stride - 1].ticks;
             measured++;
             const auto &segment = frame.gpu_segments[i];
             perf_log::write("gpu_segments", "steady_us,frame,draws,width,height,gpu_us",
                 fmt::format("{},{},{},{},{},{:.3f}", segment.start_us, frame.gpu_frame_timestamp, segment.draws,
                     segment.width, segment.height, *duration));
+            if (stride == gpu_timing::phase_query_count) {
+                const auto phases = gpu_timing::phase_times_us(timestamps, bits, period);
+                if (!phases)
+                    continue;
+                const auto &counts = segment.counts;
+                perf_log::write("gpu_phases", "steady_us,frame,passes,pipeline_changes,feedback_barriers,visibility_ranges,surface_sync,setup_us,render_us,visibility_us,surface_sync_us",
+                    fmt::format("{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f}", segment.start_us, frame.gpu_frame_timestamp,
+                        counts.passes, counts.pipeline_changes, counts.feedback_barriers, counts.visibility_ranges, counts.surface_sync ? 1 : 0,
+                        (*phases)[0], (*phases)[1], (*phases)[2], (*phases)[3]));
+            }
         }
         const bool complete = measured == frame.gpu_segments.size() && frame.gpu_segments_skipped == 0;
         const auto span = gpu_timing::elapsed_us(first, last, bits, period);

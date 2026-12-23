@@ -21,10 +21,12 @@
 
 #include <chrono>
 #include <deque>
+#include <optional>
 #include <renderer/types.h>
 #include <shader/uniform_block.h>
 #include <unordered_map>
 #include <utility>
+#include <util/gpu_timing.h>
 #include <vkutil/objects.h>
 
 struct MemState;
@@ -128,16 +130,26 @@ struct FrameDescriptor {
 
 struct FrameObject {
     // GPU time of each recording, for the perf-log "gpu_segments" channel.
-    static constexpr uint32_t GPU_QUERY_CAPACITY = 2048;
+    static constexpr uint32_t GPU_SEGMENT_CAPACITY = 1024;
+    static constexpr uint32_t GPU_QUERY_CAPACITY = GPU_SEGMENT_CAPACITY * gpu_timing::phase_query_count;
+    struct PhaseCounts {
+        uint32_t passes = 0;
+        uint32_t pipeline_changes = 0;
+        uint32_t feedback_barriers = 0;
+        uint32_t visibility_ranges = 0;
+        bool surface_sync = false;
+    };
     struct GpuSegment {
         int64_t start_us;
-        uint32_t draws;
-        uint32_t width;
-        uint32_t height;
+        uint32_t draws = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        PhaseCounts counts{};
     };
     vk::QueryPool gpu_query_pool;
     std::vector<GpuSegment> gpu_segments;
     uint64_t gpu_frame_timestamp = 0;
+    uint32_t gpu_query_stride = 2;
     uint32_t gpu_segments_submitted = 0;
     uint32_t gpu_segments_skipped = 0;
 
@@ -324,6 +336,7 @@ struct VKContext : public renderer::Context {
     int64_t scene_start_us = 0;
     // Query index of the current recording's start timestamp, or -1.
     int32_t gpu_query_index = -1;
+    std::optional<FrameObject::PhaseCounts> gpu_phases;
     bool gxmscene_viewport_logged = false;
     float surface_downscale = 1.0f;
     bool scene_macroblock_flushed = false;

@@ -197,6 +197,32 @@ TEST(GpuTiming, UnsupportedTimingIsNotZeroTime) {
     EXPECT_FALSE(gpu_timing::elapsed_us(0, 1, 64, std::numeric_limits<double>::quiet_NaN()));
 }
 
+TEST(GpuTiming, SamplesWholeFramesAndKeepsTotalQueries) {
+    for (uint64_t frame = 1; frame <= 24; ++frame) {
+        const uint32_t count = gpu_timing::queries_per_segment(frame);
+        EXPECT_EQ(count, frame % 8 == 0 ? 5u : 2u);
+    }
+}
+
+TEST(GpuTiming, SplitsAtPassAndCopyBoundariesAcrossWrap) {
+    const gpu_timing::Timestamp times[] = { { 250, 1 }, { 253, 1 }, { 6, 1 }, { 6, 1 }, { 10, 1 } };
+    const auto phases = gpu_timing::phase_times_us(times, 8, 1000);
+    ASSERT_TRUE(phases);
+    EXPECT_EQ(*phases, (std::array<double, 4>{ 3, 9, 0, 4 }));
+}
+
+TEST(GpuTiming, RejectsIncompleteOrUnorderedPhaseTimes) {
+    gpu_timing::Timestamp times[] = { { 0, 1 }, { 2, 1 }, { 5, 1 }, { 6, 1 }, { 10, 1 } };
+    for (auto &timestamp : times) {
+        timestamp.available = 0;
+        EXPECT_FALSE(gpu_timing::phase_times_us(times, 64, 1000));
+        timestamp.available = 1;
+    }
+    EXPECT_FALSE(gpu_timing::phase_times_us(times, 64, 0));
+    times[2].ticks = 8;
+    EXPECT_FALSE(gpu_timing::phase_times_us(times, 64, 1000));
+}
+
 TEST(DisplayRate, CountsDisplayTimesIndependentlyOfGuestFrames) {
     for (const uint32_t rate : { 15u, 30u, 60u }) {
         gpu_timing::DisplayRate display;
